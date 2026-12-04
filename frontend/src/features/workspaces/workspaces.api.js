@@ -9,6 +9,18 @@ export const workspacesApi = {
     return api.get(`/workspaces/${workspaceId}`)
   },
 
+  trashWorkspace(workspaceId) {
+    return api.delete(`/workspaces/${workspaceId}`)
+  },
+
+  restoreWorkspace(workspaceId) {
+    return api.post(`/workspaces/${workspaceId}/restore`)
+  },
+
+  permanentlyDeleteWorkspace(workspaceId) {
+    return api.delete(`/workspaces/${workspaceId}/permanent`)
+  },
+
   getWorkspaceMembers(workspaceId) {
     return api.get(`/workspaces/${workspaceId}/members`)
   },

@@ -1978,3 +1978,13 @@ body {
 .lifecycle-dialog .share-confirm-actions { flex-wrap: wrap; }
 .lifecycle-actions .btn, .lifecycle-dialog .btn { white-space: normal; max-width: 100%; }
 .document-editor-header-top { flex-wrap: wrap; }
+
+.workspace-association {
+  padding: 0.875rem 1rem;
+  border: 1px solid var(--app-border);
+  border-radius: 0.5rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+.workspace-attachment-picker button.document-link { width: 100%; text-align: left; }

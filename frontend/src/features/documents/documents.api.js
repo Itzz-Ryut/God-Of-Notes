@@ -80,6 +80,10 @@ export const documentsApi = {
     return api.delete(`/documents/${documentId}/permanent`)
   },
 
+  adoptDocument(documentId, workspaceId) {
+    return api.post(`/documents/${documentId}/adopt`, { workspaceId })
+  },
+
   /**
    * Update a document's title + content (F5.2 explicit save).
    *

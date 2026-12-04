@@ -1,8 +1,10 @@
 import { Link, useNavigate, useParams } from 'react-router-dom'
-import { useEffect, useState, useCallback } from 'react'
+import { useEffect, useRef, useState, useCallback } from 'react'
 import { workspacesApi } from './workspaces.api.js'
 import { api } from '../../lib/api/client.js'
 import { useAuth } from '../auth/auth.context.jsx'
+import WorkspaceLifecycleActions from './WorkspaceLifecycleActions.jsx'
+import WorkspaceDocuments from './WorkspaceDocuments.jsx'
 
 function MemberRow({ member, isCurrentUserOwner, currentUserId, membersLength, editingMemberId, editRole, editSubmitting, editError, setEditingMemberId, setEditRole, setEditError, handleEditRole, removeMemberId, removeSubmitting, removeError, setRemoveMemberId, setRemoveError, handleRemoveMember, isLeaving, leaveSubmitting, leaveError, setIsLeaving, setLeaveError, handleLeave }) {
   const isCurrentMember = currentUserId === member.userId
@@ -95,8 +97,20 @@ function MemberRow({ member, isCurrentUserOwner, currentUserId, membersLength, e
 
 function WorkspacePage() {
   const { workspaceId } = useParams()
+  return <WorkspaceView key={workspaceId} workspaceId={workspaceId} />
+}
+
+function WorkspaceView({ workspaceId }) {
   const navigate = useNavigate()
   const { user: authUser } = useAuth()
+  const [revision, setRevision] = useState(0)
+  const reload = () => setRevision((n) => n + 1)
+  const alive = useRef(true)
+  const membersRequest = useRef(0)
+  useEffect(() => {
+    alive.current = true
+    return () => { alive.current = false }
+  }, [])
 
   // Workspace data
   const [workspace, setWorkspace] = useState(null)
@@ -107,11 +121,6 @@ function WorkspacePage() {
   const [members, setMembers] = useState([])
   const [membersLoading, setMembersLoading] = useState(true)
   const [membersError, setMembersError] = useState(null)
-
-  // Documents
-  const [documents, setDocuments] = useState([])
-  const [docsLoading, setDocsLoading] = useState(true)
-  const [docsError, setDocsError] = useState(null)
 
   // Member management
   const [isAddOpen, setIsAddOpen] = useState(false)
@@ -137,21 +146,6 @@ function WorkspacePage() {
   const [leaveSubmitting, setLeaveSubmitting] = useState(false)
   const [leaveError, setLeaveError] = useState(null)
 
-  // Document picker for association
-  const [docPickerOpen, setDocPickerOpen] = useState(false)
-  const [accessibleDocs, setAccessibleDocs] = useState([])
-  const [pickerLoading, setPickerLoading] = useState(false)
-  const [pickerError, setPickerError] = useState(null)
-  const [selectedDocId, setSelectedDocId] = useState('')
-  const [addDocSubmitting, setAddDocSubmitting] = useState(false)
-  const [addDocError, setAddDocError] = useState(null)
-  const [removeDocId, setRemoveDocId] = useState(null)
-  const [removeDocSubmitting, setRemoveDocSubmitting] = useState(false)
-  const [removeDocError, setRemoveDocError] = useState(null)
-  const [restoreDocId, setRestoreDocId] = useState(null)
-  const [restoreDocSubmitting, setRestoreDocSubmitting] = useState(false)
-  const [restoreDocError, setRestoreDocError] = useState(null)
-
   // Workspace settings
   const [isEditingSettings, setIsEditingSettings] = useState(false)
   const [editName, setEditName] = useState('')
@@ -169,51 +163,41 @@ function WorkspacePage() {
   // Determine if current user is OWNER based on members response (display only; backend authoritative)
   const currentUserId = authUser?.id || null
   const currentMember = currentUserId ? members.find((m) => m.userId === currentUserId) : null
-  const isCurrentUserOwner = currentMember?.role === 'OWNER'
-  const isCurrentUserEditor = currentMember?.role === 'EDITOR'
-  const isCurrentAssociationManager = isCurrentUserOwner || isCurrentUserEditor
+  const isCurrentUserOwner = workspace?.ownerId === currentUserId && currentMember?.role === 'OWNER'
 
   const refreshMembers = useCallback(async () => {
     if (!workspaceId) return
+    const request = ++membersRequest.current
     setMembersLoading(true)
     setMembersError(null)
     try {
       const payload = await workspacesApi.getWorkspaceMembers(workspaceId)
-      setMembers(Array.isArray(payload?.members) ? payload.members : [])
+      if (alive.current && request === membersRequest.current) setMembers(Array.isArray(payload?.members) ? payload.members : [])
     } catch (err) {
-      setMembersError(err?.message || 'Failed to load members.')
-      setMembers([])
+      if (alive.current && request === membersRequest.current) { setMembersError(err?.message || 'Failed to load members.'); setMembers([]) }
     } finally {
-      setMembersLoading(false)
+      if (alive.current && request === membersRequest.current) setMembersLoading(false)
     }
   }, [workspaceId])
 
   // Workspace load
   useEffect(() => {
     if (!workspaceId) return
+    let cancelled = false
     setWsLoading(true)
     setWsError(null)
     workspacesApi.getWorkspace(workspaceId)
-      .then((payload) => setWorkspace(payload?.workspace ?? null))
-      .catch((err) => { setWsError(err?.message || 'Failed to load workspace.'); setWorkspace(null) })
-      .finally(() => setWsLoading(false))
-  }, [workspaceId])
+      .then((payload) => { if (!cancelled) setWorkspace(payload?.workspace ?? null) })
+      .catch(() => { if (!cancelled) { setWsError('Workspace unavailable. It may be trashed or your access may have changed. Return to Workspaces for owner recovery controls.'); setWorkspace(null) } })
+      .finally(() => { if (!cancelled) setWsLoading(false) })
+    return () => { cancelled = true }
+  }, [workspaceId, revision])
 
   // Members load
   useEffect(() => {
     refreshMembers()
-  }, [workspaceId, refreshMembers])
-
-  // Documents load
-  useEffect(() => {
-    if (!workspaceId) return
-    setDocsLoading(true)
-    setDocsError(null)
-    workspacesApi.getWorkspaceDocuments(workspaceId)
-      .then((payload) => setDocuments(Array.isArray(payload?.documents) ? payload.documents : []))
-      .catch((err) => { setDocsError(err?.message || 'Failed to load documents.'); setDocuments([]) })
-      .finally(() => setDocsLoading(false))
-  }, [workspaceId])
+    return () => { membersRequest.current += 1 }
+  }, [workspaceId, refreshMembers, revision])
 
   // Username lookup (debounced)
   useEffect(() => {
@@ -292,102 +276,6 @@ function WorkspacePage() {
     }
   }
 
-  const handleDocAdd = async () => {
-    if (!selectedDocId) return
-    setAddDocSubmitting(true)
-    setAddDocError(null)
-    try {
-      await workspacesApi.addWorkspaceDocument(workspaceId, { documentId: selectedDocId })
-      setSelectedDocId('')
-      setDocPickerOpen(false)
-      const payload = await workspacesApi.getWorkspaceDocuments(workspaceId)
-      setDocuments(Array.isArray(payload?.documents) ? payload.documents : [])
-    } catch (err) {
-      setAddDocError(err?.message || 'Failed to add document.')
-    } finally {
-      setAddDocSubmitting(false)
-    }
-  }
-
-  const handleDocRemove = async (documentId) => {
-    setRemoveDocSubmitting(true)
-    setRemoveDocError(null)
-    try {
-      await workspacesApi.removeWorkspaceDocument(workspaceId, documentId)
-      setRemoveDocId(null)
-      const payload = await workspacesApi.getWorkspaceDocuments(workspaceId)
-      setDocuments(Array.isArray(payload?.documents) ? payload.documents : [])
-    } catch (err) {
-      setRemoveDocError(err?.message || 'Failed to remove document.')
-    } finally {
-      setRemoveDocSubmitting(false)
-    }
-  }
-
-  const handleDocRestore = async (documentId) => {
-    setRestoreDocSubmitting(true)
-    setRestoreDocError(null)
-    try {
-      await workspacesApi.restoreWorkspaceDocument(workspaceId, documentId)
-      setRestoreDocId(null)
-      const payload = await workspacesApi.getWorkspaceDocuments(workspaceId)
-      setDocuments(Array.isArray(payload?.documents) ? payload.documents : [])
-    } catch (err) {
-      setRestoreDocError(err?.message || 'Failed to restore association.')
-    } finally {
-      setRestoreDocSubmitting(false)
-    }
-  }
-
-  const [trashSubmitting, setTrashSubmitting] = useState(false)
-  const [trashError, setTrashError] = useState(null)
-  const [trashConfirm, setTrashConfirm] = useState(false)
-  const [restoreWsSubmitting, setRestoreWsSubmitting] = useState(false)
-  const [restoreWsError, setRestoreWsError] = useState(null)
-  const [deleteWsSubmitting, setDeleteWsSubmitting] = useState(false)
-  const [deleteWsError, setDeleteWsError] = useState(null)
-  const [deleteConfirm, setDeleteConfirm] = useState(false)
-
-  const handleTrashWorkspace = async () => {
-    setTrashSubmitting(true)
-    setTrashError(null)
-    try {
-      const payload = await workspacesApi.trashWorkspace(workspaceId)
-      setWorkspace(payload?.workspace ?? workspace)
-      setTrashConfirm(false)
-    } catch (err) {
-      setTrashError(err?.message || 'Failed to trash workspace.')
-    } finally {
-      setTrashSubmitting(false)
-    }
-  }
-
-  const handleRestoreWorkspace = async () => {
-    setRestoreWsSubmitting(true)
-    setRestoreWsError(null)
-    try {
-      const payload = await workspacesApi.restoreWorkspace(workspaceId)
-      setWorkspace(payload?.workspace ?? workspace)
-    } catch (err) {
-      setRestoreWsError(err?.message || 'Failed to restore workspace.')
-    } finally {
-      setRestoreWsSubmitting(false)
-    }
-  }
-
-  const handlePermanentlyDeleteWorkspace = async () => {
-    setDeleteWsSubmitting(true)
-    setDeleteWsError(null)
-    try {
-      await workspacesApi.permanentlyDeleteWorkspace(workspaceId)
-      navigate('/workspaces')
-    } catch (err) {
-      setDeleteWsError(err?.message || 'Failed to permanently delete workspace.')
-    } finally {
-      setDeleteWsSubmitting(false)
-    }
-  }
-
   const handleUpdateSettings = async () => {
     setSettingsSubmitting(true)
     setSettingsError(null)
@@ -431,22 +319,8 @@ function WorkspacePage() {
     }
   }
 
-  useEffect(() => {
-    if (docPickerOpen && workspace && workspace.workspaceState === 'ACTIVE') {
-      setPickerLoading(true)
-      setPickerError(null)
-      api.get('/documents').then((payload) => {
-        setAccessibleDocs(Array.isArray(payload?.documents) ? payload.documents : [])
-      }).catch((err) => {
-        setPickerError(err?.message || 'Failed to load accessible documents.')
-        setAccessibleDocs([])
-      }).finally(() => setPickerLoading(false))
-    }
-  }, [docPickerOpen, workspace, workspaceId])
-
   const hasWorkspaceError = wsError !== null
   const isEmptyMembers = !membersLoading && !membersError && members.length === 0
-  const isEmptyDocs = !docsLoading && !docsError && documents.length === 0
 
   return (
     <section className="documents-page" aria-busy={wsLoading ? true : undefined}>
@@ -462,7 +336,7 @@ function WorkspacePage() {
         <>
           <p role="alert" className="form-error">{wsError}</p>
           <div className="documents-actions">
-            <button type="button" className="btn btn-secondary" onClick={() => window.location.reload()}>
+            <button type="button" className="btn btn-secondary" onClick={reload}>
               Try again
             </button>
           </div>
@@ -492,6 +366,11 @@ function WorkspacePage() {
         </>
       )}
 
+      {workspace && !wsLoading && !wsError && <WorkspaceLifecycleActions workspace={workspace}
+        userId={currentUserId} onRefresh={reload} onCompleted={(message) => {
+          navigate('/workspaces', { replace: true, state: { workspaceNotice: message } })
+        }} />}
+
       {isCurrentUserOwner && workspace && !wsLoading && !wsError && showSettingsPanel && (
         <div style={{ marginBottom: '1rem', padding: '1rem 1.25rem', border: '1px solid var(--app-border)', borderRadius: '0.5rem', background: 'transparent', position: 'relative' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem' }}>
@@ -504,12 +383,6 @@ function WorkspacePage() {
               {workspace.description && <p style={{ margin: '0 0 0.75rem', color: 'var(--app-text-muted)' }}>{workspace.description}</p>}
               <div style={{ display: 'flex', gap: '0.75rem' }}>
                 <button className="btn btn-secondary" style={{ fontSize: '0.875rem', padding: '0.35rem 0.6rem' }} onClick={() => { setEditName(workspace.name); setEditDescription(workspace.description || ''); setIsEditingSettings(true); setSettingsError(null); }}>Edit settings</button>
-                <button className="btn btn-secondary" style={{ fontSize: '0.875rem', padding: '0.35rem 0.6rem', color: (workspace.workspaceState === 'ACTIVE' ? 'var(--error)' : 'inherit'), borderColor: (workspace.workspaceState === 'ACTIVE' ? 'var(--error)' : 'inherit') }} onClick={() => { workspace.workspaceState === 'ACTIVE' ? setTrashConfirm(true) : workspace.workspaceState === 'TRASHED' ? setDeleteConfirm(true) : null; }}>{workspace.workspaceState === 'ACTIVE' ? 'Trash' : workspace.workspaceState === 'TRASHED' ? 'Permanently delete' : 'Lifecycle'}</button>
-                {workspace.workspaceState === 'TRASHED' && (
-                  <button className="btn btn-secondary" style={{ fontSize: '0.875rem', padding: '0.35rem 0.6rem' }} onClick={handleRestoreWorkspace} disabled={restoreWsSubmitting}>
-                    {restoreWsSubmitting ? 'Restoring…' : 'Restore'}
-                  </button>
-                )}
               </div>
               <div style={{ marginTop: '0.75rem', paddingTop: '0.5rem', borderTop: '1px solid var(--app-border)' }}>
                 <h4 style={{ margin: '0 0 0.25rem', fontSize: '0.875rem', fontWeight: 600, color: 'var(--app-text)' }}>Ownership</h4>
@@ -670,121 +543,12 @@ function WorkspacePage() {
         </ul>
       )}
 
-      <h2 style={{ fontSize: '1.05rem', fontWeight: 600, margin: '1rem 0 0.5rem', color: 'var(--app-text)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-        <span>Documents</span>
-        {isCurrentAssociationManager && workspace && !wsLoading && !wsError && workspace.workspaceState === 'ACTIVE' && (
-          <button type="button" className="btn btn-secondary" style={{ fontSize: '0.75rem', padding: '0.35rem 0.6rem' }} onClick={() => { setDocPickerOpen(true); setSelectedDocId(''); setAddDocError(null); }}>
-            + Add document
-          </button>
-        )}
-      </h2>
-      {docPickerOpen && (
-        <div style={{ padding: '1rem 1.25rem', border: '1px solid var(--app-border)', borderRadius: '0.5rem', background: 'transparent', marginBottom: '0.75rem', display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
-          <h3 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 600, color: 'var(--app-text)' }}>Select document</h3>
-          <p style={{ margin: 0, fontSize: '0.875rem', color: 'var(--app-text-muted)' }}>Search your accessible documents</p>
-          {pickerLoading && <p role="status">Loading documents…</p>}
-          {pickerError && <p role="alert" className="form-error">{pickerError}</p>}
-          {accessibleDocs.length === 0 && !pickerLoading && !pickerError && <p style={{ color: 'var(--app-text-muted)' }}>No accessible documents.</p>}
-          {accessibleDocs.length > 0 && !pickerLoading && (
-            <ul style={{ listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
-              {accessibleDocs.map((doc) => (
-                <li key={doc.id}>
-                  <button type="button" style={{ display: 'block', width: '100%', textAlign: 'left', padding: '0.5rem 0.75rem', border: '1px solid var(--app-border)', borderRadius: '0.375rem', background: 'transparent', cursor: 'pointer', fontSize: '0.9375rem', color: selectedDocId === doc.id ? 'var(--app-text)' : 'var(--app-text-muted)', fontWeight: selectedDocId === doc.id ? 600 : 400 }} onClick={() => setSelectedDocId(doc.id)}>
-                    <div style={{ fontWeight: 600 }}>{doc.title}</div>
-                    <div style={{ fontSize: '0.8125rem', color: 'var(--app-text-muted)' }}>{doc.documentState || 'ACTIVE'}</div>
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
-          {addDocError && <p className="form-error">{addDocError}</p>}
-          <div className="documents-actions">
-            <button type="button" className="btn btn-secondary" onClick={() => { setDocPickerOpen(false); setSelectedDocId(''); setAddDocError(null); }} disabled={addDocSubmitting}>Cancel</button>
-            <button type="button" className="btn btn-primary" onClick={handleDocAdd} disabled={addDocSubmitting || !selectedDocId}>
-              {addDocSubmitting ? 'Adding…' : 'Add to workspace'}
-            </button>
-          </div>
-        </div>
+      {workspace?.workspaceState === 'ACTIVE' && !wsLoading && !wsError && (
+        <WorkspaceDocuments workspace={workspace} userId={currentUserId}
+          role={!membersLoading && !membersError ? currentMember?.role : undefined}
+          onAuthorityRefresh={reload} />
       )}
-      {docsLoading && <p role="status">Loading documents…</p>}
-      {docsError && !docsLoading && <p role="alert" className="form-error">{docsError}</p>}
-      {documents.length === 0 && !docsLoading && !docsError && (
-        <p style={{ color: 'var(--app-text-muted)' }}>No documents in this workspace yet.</p>
-      )}
-      {documents.length > 0 && !docsLoading && (
-        <ul style={{ listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
-          {documents.map((doc) => (
-            <li key={doc.id}>
-              <div style={{ padding: '0.875rem 1rem', border: '1px solid var(--app-border)', borderRadius: '0.5rem', color: 'var(--app-text)', background: 'transparent', display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
-                <Link to={`/documents/${doc.id}`} style={{ fontWeight: 600, textDecoration: 'none', color: 'var(--app-text)' }}>
-                  {doc.title}
-                </Link>
-                <span style={{ fontSize: '0.875rem', color: 'var(--app-text-muted)' }}>
-                  {(() => {
-                    const d = doc.associationState || doc.documentState || 'ACTIVE'
-                    const docState = doc.documentState || 'ACTIVE'
-                    const assocState = doc.associationState || 'ACTIVE'
-                    if (assocState === docState) {
-                      return <span style={{ textTransform: 'uppercase', letterSpacing: '0.04em', fontWeight: 600 }}>{assocState === 'WORKSPACE_TRASHED' ? 'Workspace trashed' : assocState === 'OWNER_TRASHED' ? 'Owner trashed' : 'Active'}</span>
-                    }
-                    return (
-                      <>
-                        <span style={{ textTransform: 'uppercase', letterSpacing: '0.04em', fontWeight: 600 }}>{assocState === 'WORKSPACE_TRASHED' ? 'Workspace trashed' : assocState === 'OWNER_TRASHED' ? 'Owner trashed' : 'Active'}</span>
-                        <span style={{ marginLeft: '0.25rem' }}>·</span>
-                        <span style={{ textTransform: 'uppercase', letterSpacing: '0.04em', fontWeight: 600 }}>{docState === 'WORKSPACE_TRASHED' ? 'Workspace trashed' : docState === 'OWNER_TRASHED' ? 'Owner trashed' : 'Active'}</span>
-                      </>
-                    )
-                  })()}
-                  {doc.createdAt && <span> · Created {new Date(doc.createdAt).toLocaleDateString()}</span>}
-                </span>
-                  {isCurrentAssociationManager && (
-                    <div style={{ display: 'flex', gap: '0.5rem', marginTop: '0.25rem', flexWrap: 'wrap' }}>
-                      {doc.associationState === 'WORKSPACE_TRASHED' ? (
-                        <>
-                          {restoreDocId === doc.id ? (
-                            <>
-                              <span style={{ fontSize: '0.8125rem', color: 'var(--app-text-muted)' }}>Restore association?</span>
-                              <button className="btn btn-secondary" style={{ fontSize: '0.75rem', padding: '0.35rem 0.6rem' }} onClick={() => handleDocRestore(doc.id)} disabled={restoreDocSubmitting}>
-                                {restoreDocSubmitting ? 'Restoring…' : 'Confirm restore'}
-                              </button>
-                              <button className="btn btn-secondary" style={{ fontSize: '0.75rem', padding: '0.35rem 0.6rem' }} onClick={() => { setRestoreDocId(null); setRestoreDocError(null); }} disabled={restoreDocSubmitting}>
-                                Cancel
-                              </button>
-                              {restoreDocError && <span style={{ fontSize: '0.75rem', color: 'var(--error)' }}>{restoreDocError}</span>}
-                            </>
-                          ) : (
-                            <button className="btn btn-secondary" style={{ fontSize: '0.75rem', padding: '0.35rem 0.6rem' }} onClick={() => { setRestoreDocId(doc.id); setRestoreDocError(null); }}>
-                              Restore
-                            </button>
-                          )}
-                        </>
-                      ) : doc.associationState === 'ACTIVE' ? (
-                        <>
-                          {removeDocId === doc.id ? (
-                            <>
-                              <span style={{ fontSize: '0.8125rem', color: 'var(--app-text-muted)' }}>Remove from workspace?</span>
-                              <button className="btn btn-secondary" style={{ fontSize: '0.75rem', padding: '0.35rem 0.6rem', color: 'var(--error)', borderColor: 'var(--error)' }} onClick={() => handleDocRemove(doc.id)} disabled={removeDocSubmitting}>
-                                {removeDocSubmitting ? 'Removing…' : 'Confirm'}
-                              </button>
-                              <button className="btn btn-secondary" style={{ fontSize: '0.75rem', padding: '0.35rem 0.6rem' }} onClick={() => { setRemoveDocId(null); setRemoveDocError(null); }} disabled={removeDocSubmitting}>
-                                Cancel
-                              </button>
-                              {removeDocError && <span style={{ fontSize: '0.75rem', color: 'var(--error)' }}>{removeDocError}</span>}
-                            </>
-                          ) : (
-                            <button className="btn btn-secondary" style={{ fontSize: '0.75rem', padding: '0.35rem 0.6rem', color: 'var(--error)', borderColor: 'var(--error)' }} onClick={() => { setRemoveDocId(doc.id); setRemoveDocError(null); }}>
-                              Remove
-                            </button>
-                          )}
-                        </>
-                      ) : null}
-                    </div>
-                  )}
-              </div>
-            </li>
-          ))}
-        </ul>
-      )}
+
     </section>
   )
 }

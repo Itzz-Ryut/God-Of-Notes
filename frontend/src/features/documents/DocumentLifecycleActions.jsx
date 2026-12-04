@@ -2,12 +2,12 @@ import { useEffect, useId, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { createLifecycleSubmission, lifecycleCopy, lifecycleError, personalLifecycleActions } from './documentLifecycle.js'
 
-export function LifecycleConfirmation({ action, title, pending, error, completed, dirty, onConfirm, onCancel, onRefresh }) {
+export function LifecycleConfirmation({ action, copy: confirmationCopy, title, pending, error, completed, dirty, onConfirm, onCancel, onRefresh }) {
   const headingId = useId()
   const detailId = useId()
   const dialogRef = useRef(null)
   const current = useRef(null)
-  const copy = lifecycleCopy[action]
+  const copy = confirmationCopy ?? lifecycleCopy[action]
 
   useEffect(() => { current.current = { pending, onCancel } }, [pending, onCancel])
 

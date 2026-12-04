@@ -1,6 +1,8 @@
-import { useEffect, useState } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
+import { useEffect, useRef, useState } from 'react'
+import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { workspacesApi } from './workspaces.api.js'
+import { useAuth } from '../auth/auth.context.jsx'
+import WorkspaceLifecycleActions from './WorkspaceLifecycleActions.jsx'
 
 function CreateWorkspaceForm({ open, onCancel, onCreated }) {
   const [name, setName] = useState('')
@@ -76,41 +78,52 @@ function CreateWorkspaceForm({ open, onCancel, onCreated }) {
   )
 }
 
-function WorkspaceCard({ workspace }) {
-  return (
-    <Link to={`/workspaces/${workspace.id}`} className="document-link" aria-label={`Open workspace ${workspace.name}`}>
-      <span className="document-title">{workspace.name}</span>
-      {workspace.description && <span className="document-meta">{workspace.description}</span>}
-      <span className="document-meta">
-        <span className="document-state">{workspace.workspaceState}</span>
-      </span>
-    </Link>
-  )
+export function WorkspaceCard({ workspace, userId, disabled, onCompleted, onRefresh }) {
+  const title = <>
+    <span className="document-title">{workspace.name}</span>
+    {workspace.description && <span className="document-meta">{workspace.description}</span>}
+    <span className="document-meta"><span className="document-state">{workspace.workspaceState}</span></span>
+  </>
+  return <div>
+    {workspace.workspaceState === 'ACTIVE'
+      ? <Link to={`/workspaces/${workspace.id}`} className="document-link" aria-label={`Open workspace ${workspace.name}`}>{title}</Link>
+      : <div className="document-link">{title}<p>Workspace access is suspended. Its owner can restore or permanently delete it here.</p></div>}
+    <WorkspaceLifecycleActions workspace={workspace} userId={userId} disabled={disabled}
+      onCompleted={onCompleted} onRefresh={onRefresh} />
+  </div>
 }
 
 function WorkspacesPage() {
   const navigate = useNavigate()
+  const { user } = useAuth()
+  const location = useLocation()
+  const [notice, setNotice] = useState(location.state?.workspaceNotice ?? '')
+  const mounted = useRef(true)
+  const requestId = useRef(0)
   const [workspaces, setWorkspaces] = useState([])
   const [isLoading, setIsLoading] = useState(true)
   const [error, setError] = useState(null)
   const [isCreateOpen, setIsCreateOpen] = useState(false)
 
   const load = async () => {
+    const id = ++requestId.current
     setIsLoading(true)
     setError(null)
     try {
       const payload = await workspacesApi.listWorkspaces()
-      setWorkspaces(Array.isArray(payload?.workspaces) ? payload.workspaces : [])
-    } catch (err) {
-      setError(err?.message || 'Failed to load workspaces.')
+      if (mounted.current && id === requestId.current) setWorkspaces(Array.isArray(payload?.workspaces) ? payload.workspaces : [])
+    } catch {
+      if (mounted.current && id === requestId.current) setError('Failed to load workspaces. Please try again.')
     } finally {
-      setIsLoading(false)
+      if (mounted.current && id === requestId.current) setIsLoading(false)
     }
   }
 
   useEffect(() => {
+    mounted.current = true
     load()
-  }, [])
+    return () => { mounted.current = false; requestId.current += 1 }
+  }, [user?.id])
 
   const handleCreated = (createdWorkspace) => {
     setIsCreateOpen(false)
@@ -126,6 +139,7 @@ function WorkspacesPage() {
   return (
     <section className="documents-page" aria-busy={isLoading || undefined}>
       <h1>Workspaces</h1>
+      {notice && <p role="status">{notice}</p>}
 
       <div className="documents-actions documents-heading-actions">
         <button
@@ -170,7 +184,8 @@ function WorkspacesPage() {
         <ul className="document-list" aria-label="Workspaces">
           {workspaces.map((ws) => (
             <li key={ws.id} className="document-item">
-              <WorkspaceCard workspace={ws} />
+              <WorkspaceCard workspace={ws} userId={user?.id} disabled={isLoading}
+                onCompleted={async (message) => { setNotice(message); await load() }} onRefresh={load} />
             </li>
           ))}
         </ul>
