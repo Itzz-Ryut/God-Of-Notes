@@ -5,37 +5,8 @@ import { useAuth } from "./auth.context.jsx";
 import { authApi } from "./auth.api.js";
 import { getAuthErrorMessage, getAuthFieldErrors } from "./authErrors.js";
 import { ApiError } from "../../lib/api/errors.js";
+import { getSafeRedirectLocation } from "./authRedirect.js";
 import GoogleAuthButton from "./GoogleAuthButton.jsx";
-
-/**
- * Resolve the intended destination preserved by RequireAuth (router state
- * `from`, a location object), safely (F3.6).
- *
- * Internal-only by construction: the value comes from React Router state, not
- * from a user-controllable query string, and it is accepted only when it is a
- * plain object whose pathname is an app-internal absolute path. Anything else
- * (missing, malformed, protocol-relative, external) falls back to the
- * authenticated app entry — an open redirect is not possible.
- */
-function getSafeRedirectLocation(locationState) {
-  const from = locationState?.from;
-  if (!from || typeof from !== "object") return null;
-
-  const { pathname, search, hash } = from;
-  if (
-    typeof pathname !== "string" ||
-    !pathname.startsWith("/") ||
-    pathname.startsWith("//")
-  ) {
-    return null;
-  }
-
-  return {
-    pathname,
-    search: typeof search === "string" ? search : "",
-    hash: typeof hash === "string" ? hash : "",
-  };
-}
 
 function LoginPage() {
   const navigate = useNavigate();

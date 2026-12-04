@@ -7,7 +7,8 @@
     "dev": "nodemon src/server.js",
     "start": "node src/server.js",
     "test": "node --test src/modules/auth/google.service.configured.test.js && node --test src/modules/auth/google.service.unconfigured.test.js",
-    "test:lifecycle": "node --test --test-isolation=none src/modules/documents/lifecycle.test.js"
+    "test:lifecycle": "node --test --test-isolation=none src/modules/documents/lifecycle.test.js",
+    "test:e2e": "node tests/lifecycle.e2e.mjs"
   },
   "keywords": [],
   "author": "",
