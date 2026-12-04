@@ -84,7 +84,7 @@ export function WorkspaceCard({ workspace, userId, disabled, onCompleted, onRefr
     {workspace.description && <span className="document-meta">{workspace.description}</span>}
     <span className="document-meta"><span className="document-state">{workspace.workspaceState}</span></span>
   </>
-  return <div>
+  return <div className="workspace-card">
     {workspace.workspaceState === 'ACTIVE'
       ? <Link to={`/workspaces/${workspace.id}`} className="document-link" aria-label={`Open workspace ${workspace.name}`}>{title}</Link>
       : <div className="document-link">{title}<p>Workspace access is suspended. Its owner can restore or permanently delete it here.</p></div>}
@@ -111,7 +111,7 @@ function WorkspacesPage() {
     setError(null)
     try {
       const payload = await workspacesApi.listWorkspaces()
-      if (mounted.current && id === requestId.current) setWorkspaces(Array.isArray(payload?.workspaces) ? payload.workspaces : [])
+      if (mounted.current && id === requestId.current) setWorkspaces(Array.isArray(payload?.workspaces) ? payload.workspaces.filter((workspace) => workspace.workspaceState !== 'TRASHED') : [])
     } catch {
       if (mounted.current && id === requestId.current) setError('Failed to load workspaces. Please try again.')
     } finally {

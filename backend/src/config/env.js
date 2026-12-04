@@ -10,7 +10,14 @@ const requiredEnv = (name) => {
   return value;
 };
 
+const emailTransport = process.env.EMAIL_TRANSPORT || "brevo";
+if (!["brevo", "console"].includes(emailTransport) ||
+    (emailTransport === "console" && process.env.NODE_ENV !== "development")) {
+  throw new Error("EMAIL_TRANSPORT=console requires NODE_ENV=development; production requires Brevo");
+}
+
 const env = {
+  emailTransport,
   port: Number(process.env.PORT) || 5000,
 
   databaseUrl: requiredEnv("DATABASE_URL"),

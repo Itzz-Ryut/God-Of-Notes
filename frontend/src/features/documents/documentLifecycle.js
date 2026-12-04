@@ -43,21 +43,20 @@ export function lifecycleError(error) {
   return 'The request could not be confirmed. Refresh to check the document state before trying again.'
 }
 
-/** The API has no owner query. Select owner rows BEFORE slicing a personal trash
- * page, scanning as many accessible server pages as necessary. One extra owned
- * row proves hasNext; a short server page proves exhaustion. Never use the
- * length of a post-filtered server page as pagination metadata. */
+/** The API has no personal-trash visibility query. Filter accessible rows before
+ * slicing normal or Trash pages. One extra visible row proves hasNext; a short
+ * server page proves exhaustion. Active-only pages retain server pagination. */
 export async function loadDocumentPage({ userId, search, state, page, pageSize = 20 }, {
   list = (options) => documentsApi.listDocuments(options),
   isCancelled = () => false,
 } = {}) {
-  if (state !== 'OWNER_TRASHED') {
+  if (state === 'ACTIVE') {
     const payload = await list({ search, state, page, limit: pageSize })
     const documents = Array.isArray(payload?.documents) ? payload.documents : []
     return { documents, hasNext: documents.length === pageSize }
   }
-  if (typeof userId !== 'string' || !userId) throw new Error('A current user is required for personal trash')
-  const owned = []
+  if (typeof userId !== 'string' || !userId) throw new Error('A current user is required for document listings')
+  const visible = []
   const seen = new Set()
   const offset = (page - 1) * pageSize
   for (let sourcePage = 1; !isCancelled(); sourcePage += 1) {
@@ -65,13 +64,15 @@ export async function loadDocumentPage({ userId, search, state, page, pageSize =
     if (isCancelled()) return null
     const documents = Array.isArray(payload?.documents) ? payload.documents : []
     for (const document of documents) {
-      if (isDocumentOwner(document, userId) && document.documentState === 'OWNER_TRASHED' && !seen.has(document.id)) {
+      if ((state === 'OWNER_TRASHED'
+        ? isDocumentOwner(document, userId) && document.documentState === 'OWNER_TRASHED'
+        : !(isDocumentOwner(document, userId) && document.documentState === 'OWNER_TRASHED')) && !seen.has(document.id)) {
         seen.add(document.id)
-        owned.push(document)
+        visible.push(document)
       }
     }
-    if (owned.length > offset + pageSize || documents.length < 100) {
-      return { documents: owned.slice(offset, offset + pageSize), hasNext: owned.length > offset + pageSize }
+    if (visible.length > offset + pageSize || documents.length < 100) {
+      return { documents: visible.slice(offset, offset + pageSize), hasNext: visible.length > offset + pageSize }
     }
   }
   return null

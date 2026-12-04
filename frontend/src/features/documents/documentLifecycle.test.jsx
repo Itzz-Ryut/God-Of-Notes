@@ -172,6 +172,16 @@ describe('personal trash pagination', () => {
     await expect(loadDocumentPage({ userId: 'me', state: 'OWNER_TRASHED', page: 1 }, { list })).rejects.toThrow('offline')
   })
 
+  it('fills normal pages across personal trash while retaining foreign owner trash access', async () => {
+    const trash = Array.from({length: 100}, (_, i) => document({id: `trash-${i}`, documentState: 'OWNER_TRASHED'}))
+    const visible = Array.from({length: 21}, (_, i) => document({id: `visible-${i}`, ownerId: 'other', documentState: 'OWNER_TRASHED', access: {permission: 'EDITOR', source: 'WORKSPACE'}}))
+    const list = vi.fn().mockResolvedValueOnce({documents: trash}).mockResolvedValueOnce({documents: visible})
+    const result = await loadDocumentPage({userId: 'me', state: '', page: 1}, {list})
+    expect(result.documents).toEqual(visible.slice(0, 20))
+    expect(result.hasNext).toBe(true)
+    expect(list).toHaveBeenCalledTimes(2)
+  })
+
   it('preserves ordinary server pagination for Active and All', async () => {
     const list = vi.fn().mockResolvedValue({ documents: [document({ ownerId: 'other' })] })
     const result = await loadDocumentPage({ userId: 'me', state: 'ACTIVE', page: 4 }, { list })

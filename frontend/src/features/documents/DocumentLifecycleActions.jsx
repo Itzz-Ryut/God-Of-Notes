@@ -1,3 +1,5 @@
+import useModalFocus from '../../components/useModalFocus.js'
+import ActionMenu from '../../components/ActionMenu.jsx'
 import { useEffect, useId, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { createLifecycleSubmission, lifecycleCopy, lifecycleError, personalLifecycleActions } from './documentLifecycle.js'
@@ -6,34 +8,9 @@ export function LifecycleConfirmation({ action, copy: confirmationCopy, title, p
   const headingId = useId()
   const detailId = useId()
   const dialogRef = useRef(null)
-  const current = useRef(null)
   const copy = confirmationCopy ?? lifecycleCopy[action]
 
-  useEffect(() => { current.current = { pending, onCancel } }, [pending, onCancel])
-
-  useEffect(() => {
-    const previousFocus = window.document.activeElement
-    const dialog = dialogRef.current
-    dialog?.querySelector('button')?.focus()
-    const handleKey = (event) => {
-      if (event.key === 'Escape') {
-        event.preventDefault()
-        if (!current.current.pending) current.current.onCancel()
-      }
-      if (event.key !== 'Tab') return
-      const buttons = [...dialog.querySelectorAll('button:not(:disabled)')]
-      if (!buttons.length) { event.preventDefault(); dialog.focus(); return }
-      const first = buttons[0], last = buttons[buttons.length - 1]
-      if (!dialog.contains(window.document.activeElement)) { event.preventDefault(); first.focus() }
-      else if (event.shiftKey && window.document.activeElement === first) { event.preventDefault(); last.focus() }
-      else if (!event.shiftKey && window.document.activeElement === last) { event.preventDefault(); first.focus() }
-    }
-    window.document.addEventListener('keydown', handleKey)
-    return () => {
-      window.document.removeEventListener('keydown', handleKey)
-      if (previousFocus?.isConnected) previousFocus.focus()
-    }
-  }, [])
+  useModalFocus(dialogRef, { pending, onCancel })
 
   return (
     <div className="share-panel-overlay lifecycle-overlay">
@@ -103,13 +80,15 @@ export default function DocumentLifecycleActions({ document, userId, disabled = 
 
   return (
     <div className="documents-actions lifecycle-actions" aria-label="Personal document actions">
+      <ActionMenu label={`Document actions: ${document.title}`}>
       {actions.map((name) => (
         <button key={name} type="button" className="btn btn-secondary" disabled={disabled || pending || completed}
           aria-label={`${lifecycleCopy[name].label}: ${document.title}`}
-          onClick={() => { setAction(name); setError(''); onActiveChange?.(true) }}>
+          onClick={(event) => { const menu = event.currentTarget.closest('details'); menu.open = false; menu.querySelector('summary').focus(); setAction(name); setError(''); onActiveChange?.(true) }}>
           {lifecycleCopy[name].label}
         </button>
       ))}
+      </ActionMenu>
       {action && createPortal(<LifecycleConfirmation action={action} title={document.title} pending={pending} error={error}
         completed={completed} dirty={dirty} onConfirm={confirm} onCancel={close} onRefresh={onRefresh} />, window.document.body)}
     </div>

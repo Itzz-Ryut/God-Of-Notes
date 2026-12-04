@@ -4,6 +4,12 @@ const EMAIL_ENDPOINT = "https://api.brevo.com/v3/smtp/email";
 
 // Only fixed diagnostic fields are logged. Provider data is never logged.
 async function deliverEmail({ email, subject, textContent, operation, correlationId }) {
+  if (env.emailTransport === "console") {
+    if (process.env.NODE_ENV !== "development") throw new Error("Development email transport forbidden");
+    console.log(JSON.stringify({ service: "development-email", email, subject, textContent }));
+    return;
+  }
+  if (env.emailTransport !== "brevo") throw new Error("Unsupported email transport");
   const safeCorrelationId = typeof correlationId === "string" && /^[a-zA-Z0-9._-]{1,64}$/.test(correlationId)
     ? correlationId : "none";
   const apiKey = env.brevoApiKey?.trim();

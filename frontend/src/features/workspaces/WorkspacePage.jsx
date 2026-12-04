@@ -9,7 +9,6 @@ import WorkspaceDocuments from './WorkspaceDocuments.jsx'
 function MemberRow({ member, isCurrentUserOwner, currentUserId, membersLength, editingMemberId, editRole, editSubmitting, editError, setEditingMemberId, setEditRole, setEditError, handleEditRole, removeMemberId, removeSubmitting, removeError, setRemoveMemberId, setRemoveError, handleRemoveMember, isLeaving, leaveSubmitting, leaveError, setIsLeaving, setLeaveError, handleLeave }) {
   const isCurrentMember = currentUserId === member.userId
   const isOwner = member.role === 'OWNER'
-  const canEditRole = isCurrentUserOwner && !isOwner && !isCurrentMember
   const canRemove = isCurrentUserOwner && !isOwner
 
   return (
@@ -320,7 +319,6 @@ function WorkspaceView({ workspaceId }) {
   }
 
   const hasWorkspaceError = wsError !== null
-  const isEmptyMembers = !membersLoading && !membersError && members.length === 0
 
   return (
     <section className="documents-page" aria-busy={wsLoading ? true : undefined}>
@@ -366,17 +364,18 @@ function WorkspaceView({ workspaceId }) {
         </>
       )}
 
-      {workspace && !wsLoading && !wsError && <WorkspaceLifecycleActions workspace={workspace}
-        userId={currentUserId} onRefresh={reload} onCompleted={(message) => {
-          navigate('/workspaces', { replace: true, state: { workspaceNotice: message } })
-        }} />}
+
 
       {isCurrentUserOwner && workspace && !wsLoading && !wsError && showSettingsPanel && (
-        <div style={{ marginBottom: '1rem', padding: '1rem 1.25rem', border: '1px solid var(--app-border)', borderRadius: '0.5rem', background: 'transparent', position: 'relative' }}>
+        <div className="workspace-settings" style={{ marginBottom: '1rem', padding: '1rem 1.25rem', border: '1px solid var(--app-border)', borderRadius: '0.5rem', background: 'transparent', position: 'relative' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.75rem' }}>
             <h3 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 600, color: 'var(--app-text)' }}>Workspace settings</h3>
             <button className="btn btn-secondary" style={{ fontSize: '0.75rem', padding: '0.25rem 0.5rem' }} onClick={() => setShowSettingsPanel(false)} aria-label="Close settings">✕</button>
           </div>
+      {workspace && !wsLoading && !wsError && <WorkspaceLifecycleActions workspace={workspace}
+        userId={currentUserId} onRefresh={reload} onCompleted={(message) => {
+          navigate('/workspaces', { replace: true, state: { workspaceNotice: message } })
+        }} />}
           {!isEditingSettings ? (
             <div>
               <p style={{ margin: '0 0 0.25rem', color: 'var(--app-text)' }}><strong>{workspace.name}</strong></p>
@@ -428,25 +427,18 @@ function WorkspaceView({ workspaceId }) {
         </div>
       )}
 
-      <h2 style={{ fontSize: '1.05rem', fontWeight: 600, margin: '1rem 0 0.5rem', color: 'var(--app-text)' }}>Members</h2>
-      {membersLoading && <p role="status">Loading members…</p>}
+      <div className="section-heading">
+        <h2>Members</h2>
+        {isCurrentUserOwner && workspace && !wsLoading && !wsError && !isAddOpen &&
+          <button type="button" className="btn btn-secondary" onClick={() => { setIsAddOpen(true); setSearchName(''); setSelectedUser(null); setSelectedRole('VIEWER'); setAddError(null); setSearchResults([]) }}>+ Add member</button>}
+      </div>
+      {membersLoading && <p role="status">Loading members...</p>}
       {membersError && !membersLoading && <p role="alert" className="form-error">{membersError}</p>}
-      {members.length === 0 && !membersLoading && !membersError && (
-        <p style={{ color: 'var(--app-text-muted)' }}>No members yet.</p>
-      )}
+      {members.length === 0 && !membersLoading && !membersError && <p>No members yet.</p>}
 
       {/* Add member control — only for OWNER per backend authorization */}
-      {isCurrentUserOwner && workspace && !wsLoading && !wsError && (
+      {isCurrentUserOwner && workspace && !wsLoading && !wsError && isAddOpen && (
         <div style={{ marginBottom: '1rem' }}>
-          {!isAddOpen ? (
-            <button
-              type="button"
-              className="btn btn-secondary"
-              onClick={() => { setIsAddOpen(true); setSearchName(''); setSelectedUser(null); setSelectedRole('VIEWER'); setAddError(null); setSearchResults([]); }}
-            >
-              + Add member
-            </button>
-          ) : (
             <div style={{ padding: '1rem 1.25rem', border: '1px solid var(--app-border)', borderRadius: '0.5rem', background: 'transparent', display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
               <h3 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 600, color: 'var(--app-text)' }}>Add member</h3>
               <div className="form-group">
@@ -505,7 +497,6 @@ function WorkspaceView({ workspaceId }) {
                 </button>
               </div>
             </div>
-          )}
         </div>
       )}
 

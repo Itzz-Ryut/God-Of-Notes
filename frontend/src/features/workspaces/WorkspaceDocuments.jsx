@@ -1,3 +1,4 @@
+import ActionMenu from '../../components/ActionMenu.jsx'
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { workspacesApi } from './workspaces.api.js'
@@ -10,6 +11,7 @@ export function AssociationList({ heading, documents, workspace, role, userId, d
     {!documents.length && <p>No {heading.toLowerCase()}.</p>}
     <ul className="document-list">
       {documents.map((document) => {
+        const actions = associationActions(workspace, role, document, userId)
         const openable = document.associationState === 'ACTIVE' && ['ACTIVE', 'OWNER_TRASHED'].includes(document.documentState)
         return <li key={document.id} className="document-item workspace-association">
           {openable ? <Link className="document-title" to={`/documents/${document.id}`}>{document.title}</Link>
@@ -22,12 +24,12 @@ export function AssociationList({ heading, documents, workspace, role, userId, d
               {document.documentState === 'ORPHANED' ? 'No personal owner' : 'Workspace-managed (no personal owner)'}
             </span>}
           </div>
-          <div className="documents-actions lifecycle-actions">
-            {associationActions(workspace, role, document, userId).map((action) => <WorkspaceAction
+          {actions.length > 0 && <ActionMenu label={`Association actions: ${document.title}`}>
+            {actions.map((action) => <WorkspaceAction
               key={`${document.id}:${document.documentState}:${document.associationState}:${action}`}
               action={action} workspaceId={workspace.id} documentId={document.id} title={document.title}
               disabled={disabled} onCompleted={onCompleted} onRefresh={onRefresh} />)}
-          </div>
+          </ActionMenu>}
         </li>
       })}
     </ul>
@@ -121,7 +123,9 @@ export default function WorkspaceDocuments({ workspace, role, userId, onAuthorit
   }
 
   return <section aria-label="Workspace document associations" aria-busy={loading || undefined}>
-    <h2>Documents</h2>
+    <div className="section-heading"><h2>Documents</h2>
+      {manager && current && !current.error && <button type="button" className="btn btn-secondary" disabled={pickerOpen} onClick={() => setPickerOpen(true)}>+ Attach document</button>}
+    </div>
     {notice && <p role="status">{notice}</p>}
     {loading && <p role="status">Loading document associations…</p>}
     {current?.error && <>
@@ -129,9 +133,6 @@ export default function WorkspaceDocuments({ workspace, role, userId, onAuthorit
       <button type="button" className="btn btn-secondary" onClick={refresh}>Refresh workspace</button>
     </>}
     {current && !current.error && <>
-      {manager && <div className="documents-actions">
-        <button type="button" className="btn btn-secondary" disabled={pickerOpen} onClick={() => setPickerOpen(true)}>+ Attach document</button>
-      </div>}
       {pickerOpen && manager && <DocumentAttachmentPicker workspace={workspace} userId={userId}
         associations={documents} onCompleted={completed} onCancel={() => setPickerOpen(false)} onRefresh={refresh} />}
       <AssociationList heading="Active associations" documents={active} workspace={workspace} role={role}

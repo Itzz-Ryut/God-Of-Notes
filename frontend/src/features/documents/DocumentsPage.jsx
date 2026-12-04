@@ -3,29 +3,11 @@ import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-do
 import CreateDocumentForm from './CreateDocumentForm.jsx'
 import { useAuth } from '../auth/auth.context.jsx'
 import DocumentLifecycleActions from './DocumentLifecycleActions.jsx'
-import { isDocumentOwner, loadDocumentPage } from './documentLifecycle.js'
+import { loadDocumentPage } from './documentLifecycle.js'
 
-/**
- * Documents list page (F4.1 + F4.2).
- *
- * F4.2 extends the F4.1 data-backed list with backend-supported discovery:
- * debounced title search, document-state filter, page-based pagination, and
- * URL-backed list state (`?search=&state=&page=`) that survives refresh and
- * browser back/forward.
- *
- * Backend contract (source of truth): GET /api/documents accepts page,
- * limit (default 20, max 100), search (title only, case-insensitive) and
- * state (ACTIVE | OWNER_TRASHED). The response is { documents: [...] } with
- * NO pagination metadata — page availability is therefore derived from
- * received page fullness (a full page means a next page may exist; Previous
- * is available for page > 1). No metadata is invented.
- *
- * Search and state filtering use the backend. Personal trash selects owner
- * rows across server pages before applying UI pagination. The list state lives
- * exclusively in React Router search params (never window.location). Invalid
- * URL values normalize safely without redirect loops: bad page → 1,
- * unsupported state → all.
- */
+/** Search, state and page live in the URL. Personal trash is managed on /trash.
+ * Normal All pages scan accessible API pages before slicing so hiding personal
+ * trash cannot leave gaps or incorrectly disable pagination. */
 
 const PAGE_SIZE = 20
 const SEARCH_DEBOUNCE_MS = 400
@@ -35,7 +17,6 @@ const SEARCH_DEBOUNCE_MS = 400
 const STATE_OPTIONS = [
   { value: '', label: 'All' },
   { value: 'ACTIVE', label: 'Active' },
-  { value: 'OWNER_TRASHED', label: 'Trashed' },
 ]
 
 const STATE_LABELS = {
@@ -265,11 +246,7 @@ function DocumentsPage() {
 
   const isFiltering = search.length > 0 || state !== ''
   const rows = current?.documents ?? (lastGood.userId === user?.id ? lastGood.documents : [])
-  // Do not temporarily expose other owners' rows under the personal Trash filter
-  // while preserving a previous result during a request transition.
-  const documents = state === 'OWNER_TRASHED'
-    ? rows.filter((document) => isDocumentOwner(document, user?.id) && document.documentState === 'OWNER_TRASHED')
-    : rows
+  const documents = rows
   const hasError = Boolean(current?.error)
   // Loading = no result yet for the current URL state (first load, or a
   // param change whose response has not arrived). The previous page stays
@@ -290,7 +267,6 @@ function DocumentsPage() {
     <section className="documents-page" aria-busy={isLoading || undefined}>
       <h1>Documents</h1>
       {notice && <p role="status">{notice}</p>}
-      {state === 'OWNER_TRASHED' && <p>Personal trash: only documents you own.</p>}
 
       <div className="documents-actions documents-heading-actions">
         <button

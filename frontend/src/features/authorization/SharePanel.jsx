@@ -1,3 +1,6 @@
+import { createPortal } from 'react-dom'
+import useModalFocus from '../../components/useModalFocus.js'
+import { LifecycleConfirmation } from '../documents/DocumentLifecycleActions.jsx'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { authorizationApi } from './authorization.api.js'
 import { ApiError } from '../../lib/api/errors.js'
@@ -21,6 +24,9 @@ function SharePanel({ document, onClose }) {
 
   const [removingUserId, setRemovingUserId] = useState(null)
   const [removeLoading, setRemoveLoading] = useState(false)
+
+  const panelRef = useRef(null)
+  useModalFocus(panelRef, { pending: grantLoading || editLoading || removeLoading, onCancel: onClose })
 
   const debounceRef = useRef(null)
 
@@ -156,8 +162,8 @@ function SharePanel({ document, onClose }) {
     }
   }
 
-  return (
-    <div className="share-panel-overlay" role="dialog" aria-modal="true" aria-label="Share document">
+  return createPortal(
+    <div ref={panelRef} tabIndex={-1} className="share-panel-overlay" role="dialog" aria-modal="true" aria-label="Share document">
       <div className="share-panel">
         <div className="share-panel-header">
           <h2 className="share-panel-title">Share document</h2>
@@ -355,34 +361,12 @@ function SharePanel({ document, onClose }) {
           </div>
         )}
 
-        {/* Remove confirmation */}
-        {removingUserId && (
-          <div className="share-confirm-dialog" role="dialog" aria-modal="true" aria-label="Confirm removal">
-            <div className="share-confirm-body">
-              <p className="share-confirm-text">Remove this user&apos;s direct access?</p>
-              <p className="share-confirm-detail">They will lose direct access to this document.</p>
-              <div className="share-confirm-actions">
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  onClick={() => setRemovingUserId(null)}
-                  disabled={removeLoading}
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  onClick={handleRemoveConfirm}
-                  disabled={removeLoading}
-                  aria-busy={removeLoading ? 'true' : undefined}
-                >
-                  {removeLoading ? 'Removing…' : 'Remove'}
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
+        {removingUserId && createPortal(<LifecycleConfirmation
+          copy={{label: "Remove direct access", pending: "Removing...", description: "They will lose direct access to this document. Independent workspace access may remain."}}
+          title={permissions?.find(p => p.userId === removingUserId)?.username || 'Selected member'}
+          error={mutationError} onRefresh={async () => { await refreshPermissions(); setRemovingUserId(null) }}
+          pending={removeLoading} onCancel={() => setRemovingUserId(null)} onConfirm={handleRemoveConfirm}
+        />, window.document.body)}
 
         <div className="share-panel-footer">
           <button type="button" className="btn btn-secondary" onClick={onClose}>
@@ -390,7 +374,7 @@ function SharePanel({ document, onClose }) {
           </button>
         </div>
       </div>
-    </div>
+    </div>, window.document.body
   )
 }
 

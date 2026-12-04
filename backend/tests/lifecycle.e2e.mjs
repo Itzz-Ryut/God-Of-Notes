@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -67,6 +67,7 @@ async function evaluate(page, expression) {
   if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text);
   return result.result.value;
 }
+async function waitAction(page, text) { return eventually(() => evaluate(page, `[...document.querySelectorAll('button')].some(e => e.textContent.trim() === ${JSON.stringify(text)})`), `action ${text}`); }
 const body = page => evaluate(page, 'document.body.innerText');
 async function waitText(page, text) { return eventually(async () => (await body(page)).includes(text), text); }
 async function goto(page, route) {
@@ -74,7 +75,7 @@ async function goto(page, route) {
   await eventually(() => evaluate(page, `(location.pathname === ${JSON.stringify(route.split('?')[0])} || location.pathname === '/login') && document.readyState === 'complete'`), `navigate ${route}`);
 }
 async function click(page, text, scope = 'document') {
-  await eventually(() => evaluate(page, `(() => { const el = [...${scope}.querySelectorAll('button,a')].find(e => e.textContent.trim() === ${JSON.stringify(text)} && !e.disabled); if (!el) return false; el.click(); return true })()`), `click ${text}`);
+  await eventually(() => evaluate(page, `(() => { const el = [...${scope}.querySelectorAll('button,a')].find(e => e.textContent.trim() === ${JSON.stringify(text)} && !e.disabled); if (!el) return false; const menu = el.closest('details'); if (menu) menu.open = true; el.click(); return true })()`), `click ${text}`);
 }
 async function fill(page, selector, value) {
   await eventually(() => evaluate(page, `(() => { const el = document.querySelector(${JSON.stringify(selector)}); if (!el || el.disabled) return false; const setter = Object.getOwnPropertyDescriptor(el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype, 'value').set; setter.call(el, ${JSON.stringify(value)}); el.dispatchEvent(new Event('input', { bubbles: true })); return true })()`), `fill ${selector}`);
@@ -145,6 +146,63 @@ try {
   const ws = new WebSocket(browser.webSocketDebuggerUrl); await new Promise((resolve, reject) => { ws.addEventListener('open', resolve, { once: true }); ws.addEventListener('error', reject, { once: true }); }); cdp = new CDP(ws);
   const owner = await login(users[0]), editor = await login(users[1]), viewer = await login(users[2]);
   const cases = {
+    polish: async () => {
+      const ws = await workspace(owner, 'Design review workspace');
+      const doc = await createDoc(owner, 'Quarterly planning notes');
+      await api(owner, `/workspaces/${ws.id}/documents`, 'POST', { documentId: doc.id });
+      await api(owner, `/workspaces/${ws.id}/members`, 'POST', { userId: users[1].id, role: 'EDITOR' });
+      const shots = path.join(root, 'docs/screenshots/ui-polish');
+      await mkdir(shots, {recursive: true});
+      const screenshot = async name => {
+        await delay(250);
+        const {data} = await cdp.send('Page.captureScreenshot', {format: 'png', captureBeyondViewport: true}, owner.sessionId);
+        await writeFile(path.join(shots, name + '.png'), Buffer.from(data, 'base64'));
+      };
+      for (const theme of ['light', 'dark']) {
+        await cdp.send('Emulation.setEmulatedMedia', {features: [{name: 'prefers-color-scheme', value: theme}]}, owner.sessionId);
+        await cdp.send('Emulation.setDeviceMetricsOverride', {width: 1280, height: 900, deviceScaleFactor: 1, mobile: false}, owner.sessionId);
+        await goto(owner, `/workspaces/${ws.id}`); await waitText(owner, doc.title);
+        await screenshot(`workspace-${theme}`);
+        assert.ok(!(await body(owner)).includes('Trash workspace'));
+        await goto(owner, '/documents'); await waitText(owner, doc.title);
+        await evaluate(owner, `document.querySelector('.action-menu summary').click()`);
+        await screenshot(`document-menu-${theme}`);
+        await click(owner, 'Move to trash');
+        await eventually(() => evaluate(owner, `!!document.querySelector('[role="alertdialog"]')`), 'dialog opens');
+        assert.ok(await evaluate(owner, `document.getElementById('root').inert && document.querySelector('[role="alertdialog"]').contains(document.activeElement)`));
+        const surface = await evaluate(owner, `getComputedStyle(document.querySelector('.lifecycle-dialog')).backgroundColor`);
+        assert.ok(surface !== 'rgba(0, 0, 0, 0)' && surface !== 'transparent');
+        await screenshot(`confirmation-${theme}`);
+        await cdp.send('Input.dispatchKeyEvent', {type: 'keyDown', key: 'Tab', code: 'Tab', modifiers: 8, windowsVirtualKeyCode: 9}, owner.sessionId);
+        assert.ok(await evaluate(owner, `document.querySelector('[role="alertdialog"]').contains(document.activeElement)`));
+        await cdp.send('Input.dispatchKeyEvent', {type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27}, owner.sessionId);
+        await eventually(() => evaluate(owner, `!document.querySelector('[role="alertdialog"]') && !document.getElementById('root').inert && document.activeElement.tagName === 'SUMMARY'`), 'focus restored');
+        await cdp.send('Emulation.setDeviceMetricsOverride', {width: 390, height: 844, deviceScaleFactor: 1, mobile: true}, owner.sessionId);
+        await goto(owner, `/workspaces/${ws.id}`); await waitText(owner, doc.title);
+        assert.ok(await evaluate(owner, `document.documentElement.scrollWidth <= innerWidth`));
+        await screenshot(`workspace-mobile-${theme}`);
+        await goto(owner, '/documents'); await waitText(owner, doc.title);
+        await click(owner, 'Move to trash'); await screenshot(`confirmation-mobile-${theme}`); await click(owner, 'Cancel');
+      }
+      await openDoc(owner, doc.id);
+      await grant(owner, doc.id, users[2], 'VIEWER');
+      await click(owner, 'Share'); await waitText(owner, users[2].username);
+      await click(owner, 'Remove');
+      await eventually(() => evaluate(owner, `!!document.querySelector('[role="alertdialog"]')`), 'nested sharing confirmation');
+      assert.ok(await evaluate(owner, `document.querySelector('[aria-label="Share document"][role="dialog"]').inert && document.querySelector('[role="alertdialog"]').contains(document.activeElement)`));
+      await screenshot('share-confirmation-mobile-dark');
+      await cdp.send('Input.dispatchKeyEvent', {type:'keyDown', key:'Escape', code:'Escape', windowsVirtualKeyCode:27}, owner.sessionId);
+      await eventually(() => evaluate(owner, `!document.querySelector('[role="alertdialog"]') && !document.querySelector('[aria-label="Share document"][role="dialog"]').inert`), 'nested confirmation returns to sharing');
+      await cdp.send('Input.dispatchKeyEvent', {type:'keyDown', key:'Escape', code:'Escape', windowsVirtualKeyCode:27}, owner.sessionId);
+      await eventually(() => evaluate(owner, `!document.querySelector('[aria-label="Share document"][role="dialog"]') && !document.getElementById('root').inert`), 'sharing closes and releases background');
+      await api(owner, `/documents/${doc.id}`, 'DELETE');
+      await goto(owner, '/documents');
+      await eventually(() => evaluate(owner, `!document.querySelector('section[aria-busy="true"]')`), 'normal list loads');
+      assert.ok(!(await body(owner)).includes(doc.title));
+      await goto(owner, `/workspaces/${ws.id}`); await waitText(owner, doc.title);
+      await goto(owner, '/trash'); await waitText(owner, doc.title);
+      check(true, 'Light/dark desktop/mobile screenshots: opaque dialogs, inert background, focus trap/restore, responsive workspace, personal trash separation and workspace access');
+    },
     auth: async () => {
       for (let i = 0; i < 3; i++) { const page = [owner, editor, viewer][i]; assert.equal((await api(page, '/users/me')).user.id, users[i].id); }
       check(true, 'Three isolated sessions authenticate through the real login form and protected redirect');
@@ -220,7 +278,7 @@ try {
     },
     personal: async () => {
       const doc = await createDoc(owner, 'E2E personal trash'); await grant(owner, doc.id, users[2], 'VIEWER'); await openDoc(owner, doc.id);
-      await confirm(owner, 'Move to trash'); await waitText(owner, 'Restore document');
+      await confirm(owner, 'Move to trash'); await waitAction(owner, 'Restore document');
       await api(viewer, `/documents/${doc.id}`, 'GET', undefined, 403);
       check(true, 'Personal trash revokes direct access and refreshes owner editor state');
       await goto(owner, '/trash'); await waitText(owner, doc.title); await confirm(owner, 'Restore document');
@@ -243,11 +301,11 @@ try {
       assert.ok(await evaluate(owner, `document.querySelector('[aria-label="Removed associations"]').textContent.includes(${JSON.stringify(doc.title)})`));
       await confirm(owner, 'Restore association'); await waitText(owner, 'Document association restored.');
       check(true, 'Workspace association removal/restoration refreshes separate active and removed lists');
-      await confirm(owner, 'Trash workspace'); await waitText(owner, 'Restore workspace');
+      await click(owner, '\u2699 Settings'); await confirm(owner, 'Trash workspace'); await goto(owner, '/workspaces'); await eventually(() => evaluate(owner, `!document.querySelector('section[aria-busy="true"]')`), 'normal workspace list loads'); assert.ok(!(await body(owner)).includes(ws.name)); await goto(owner, '/trash?tab=workspaces'); await waitAction(owner, 'Restore workspace');
       await api(editor, `/workspaces/${ws.id}/documents`, 'GET', undefined, 403);
       await goto(owner, '/trash?tab=workspaces'); await waitText(owner, ws.name); await confirm(owner, 'Restore workspace');
       check((await api(editor, `/workspaces/${ws.id}/documents`)).documents.some(d => d.id === doc.id), 'Workspace trash suspends access; Trash restoration preserves memberships and associations');
-      await goto(owner, `/workspaces/${ws.id}`); await waitText(owner, 'Trash workspace'); await confirm(owner, 'Trash workspace');
+      await goto(owner, `/workspaces/${ws.id}`); await waitText(owner, '\u2699 Settings'); await click(owner, '\u2699 Settings'); await confirm(owner, 'Trash workspace');
       await goto(owner, '/trash?tab=workspaces'); await waitText(owner, ws.name); await confirm(owner, 'Permanently delete workspace');
       await api(owner, `/workspaces/${ws.id}`, 'GET', undefined, 403);
       assert.equal((await api(owner, `/documents/${doc.id}`)).document.ownerId, users[0].id);
@@ -257,7 +315,7 @@ try {
       await api(owner, `/documents/${orphanDoc.id}`, 'DELETE'); await api(owner, `/documents/${orphanDoc.id}/permanent`, 'DELETE');
       await api(owner, `/workspaces/${adoptWs.id}/documents/${orphanDoc.id}`, 'DELETE');
       await api(owner, `/workspaces/${adoptWs.id}/documents/${orphanDoc.id}/restore`, 'POST', undefined, 409);
-      await goto(owner, `/workspaces/${adoptWs.id}`); await waitText(owner, 'Adopt orphaned document'); await confirm(owner, 'Adopt orphaned document');
+      await goto(owner, `/workspaces/${adoptWs.id}`); await waitAction(owner, 'Adopt orphaned document'); await confirm(owner, 'Adopt orphaned document');
       const adopted = (await api(owner, `/documents/${orphanDoc.id}`)).document; assert.equal(adopted.documentState, 'ACTIVE'); assert.equal(adopted.ownerId, null);
       check(true, 'Ordinary association restore cannot bypass explicit historical orphan adoption');
     },
