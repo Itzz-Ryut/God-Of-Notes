@@ -11,6 +11,9 @@ import { inputRules, wrappingInputRule, textblockTypeInputRule, smartQuotes, emD
 import { documentsApi } from './documents.api.js'
 import { ApiError } from '../../lib/api/errors.js'
 import SharePanel from '../authorization/SharePanel.jsx'
+import { useAuth } from '../auth/auth.context.jsx'
+import DocumentLifecycleActions from './DocumentLifecycleActions.jsx'
+import { canEditDocument, isDocumentOwner } from './documentLifecycle.js'
 import { editorSchema, normalizeStoredContent, stableStringify, toStoredContent } from './prosemirrorSchema.js'
 
 const TITLE_MAX = 255
@@ -100,10 +103,11 @@ function runCommand(viewRef, command) {
 
 /**
  * DocumentEditor (F5.2) — ProseMirror editing + explicit PATCH save.
- * Backend is the authority; GET exposes no editability signal so the
- * workspace is presented editable and PATCH 403 is handled honestly.
+ * Effective access comes from GET; PATCH remains authoritative at save time.
  */
-function DocumentEditor({ document }) {
+function DocumentEditor({ document, onLifecycleCompleted, onRefresh }) {
+  const { user } = useAuth()
+  const [lifecycleActive, setLifecycleActive] = useState(false)
   const baseTitle = typeof document?.title === 'string' ? document.title : ''
   const baseContent = useMemo(
     () => normalizeStoredContent(document?.content),
@@ -123,13 +127,12 @@ function DocumentEditor({ document }) {
   const [titleError, setTitleError] = useState('')
   const [saveError, setSaveError] = useState('')
   const [isSaving, setIsSaving] = useState(false)
-  const access = document?.access
-  const accessPermission = access?.permission
-  const isOwner = accessPermission === 'OWNER'
-  const isEditor = accessPermission === 'EDITOR'
-  const isEditable = isOwner || isEditor
-
   const [forbidden, setForbidden] = useState(false)
+  const isOwner = isDocumentOwner(document, user?.id)
+  const isEditable = canEditDocument(document) && !forbidden
+  const editEnabled = isEditable && !lifecycleActive && !isSaving
+  const editEnabledRef = useRef(editEnabled)
+  editEnabledRef.current = editEnabled
   const [shareOpen, setShareOpen] = useState(false)
 
   const mountRef = useRef(null)
@@ -215,8 +218,9 @@ function DocumentEditor({ document }) {
     })
     const view = new EditorView(mountRef.current, {
       state,
-      editable: () => isEditable,
+      editable: () => editEnabledRef.current,
       dispatchTransaction(tr) {
+        if (tr.docChanged && !editEnabledRef.current) return
         const next = view.state.apply(tr)
         view.updateState(next)
         if (tr.docChanged) {
@@ -233,7 +237,11 @@ function DocumentEditor({ document }) {
       view.destroy()
       viewRef.current = null
     }
-  }, [initialDocNode, document?.id, isEditable])
+  }, [initialDocNode, document?.id])
+
+  useEffect(() => {
+    viewRef.current?.setProps({ editable: () => editEnabledRef.current })
+  }, [editEnabled])
 
   const fingerprint = stableStringify({ title, content: contentJson })
   const isDirty = fingerprint !== savedFingerprint
@@ -268,7 +276,7 @@ function DocumentEditor({ document }) {
   }
 
   const handleSave = async () => {
-    if (isSaving) return
+    if (isSaving || lifecycleActive || !isEditable) return
     setSaveError('')
     const trimmed = title.trim()
     if (trimmed.length === 0) {
@@ -325,6 +333,14 @@ function DocumentEditor({ document }) {
     <section className="document-editor" aria-label="Document editor">
       <div className="document-editor-header">
       <div className="document-editor-header-top">
+        <div className="document-meta" aria-label="Document lifecycle">
+          {document.documentState === 'OWNER_TRASHED' && <span className="document-state">In owner trash</span>}
+          {document.ownerId === null && <span className="document-state">Workspace-managed (no personal owner)</span>}
+          {!isEditable && <span className="document-access">Read-only</span>}
+          {document.documentState === 'OWNER_TRASHED' && isEditable && <span>Editing through workspace access</span>}
+        </div>
+        <DocumentLifecycleActions document={document} userId={user?.id} disabled={isSaving}
+          dirty={isDirty} onCompleted={onLifecycleCompleted} onRefresh={onRefresh} onActiveChange={setLifecycleActive} />
         <Link
           to="/documents"
           className="btn btn-secondary"
@@ -342,7 +358,7 @@ function DocumentEditor({ document }) {
           type="text"
           value={title}
           maxLength={TITLE_MAX + 20}
-          readOnly={!isEditable}
+          readOnly={!editEnabled}
           onChange={(e) => {
             setTitle(e.target.value)
             setTitleError('')
@@ -361,7 +377,7 @@ function DocumentEditor({ document }) {
           {isSaving ? 'Saving…' : isDirty ? 'Unsaved changes' : 'Saved'}
         </span>
         <div className="document-savebar-actions">
-          {isOwner && (
+          {isOwner && document.documentState === 'ACTIVE' && !lifecycleActive && (
             <button
               type="button"
               className="btn btn-secondary document-share-trigger"
@@ -372,7 +388,7 @@ function DocumentEditor({ document }) {
             </button>
           )}
           {isEditable && (
-            <button type="button" className="btn btn-primary" onClick={handleSave} disabled={isSaving || !isDirty}>
+            <button type="button" className="btn btn-primary" onClick={handleSave} disabled={isSaving || lifecycleActive || !isDirty}>
               {isSaving ? 'Saving…' : 'Save'}
             </button>
           )}
@@ -406,7 +422,7 @@ function DocumentEditor({ document }) {
                 return (
                   <button key={toolLabel} type="button" className={cls}
                     onPointerDown={(e) => { e.preventDefault() }}
-                    onClick={fn} aria-pressed={ariaPressed} aria-label={toolLabel}>
+                    onClick={fn} disabled={!editEnabled} aria-pressed={ariaPressed} aria-label={toolLabel}>
                     {toolLabel}
                   </button>
                 )

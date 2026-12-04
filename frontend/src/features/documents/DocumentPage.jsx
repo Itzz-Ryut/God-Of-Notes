@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Link, useParams } from 'react-router-dom'
+import { Link, useNavigate, useParams } from 'react-router-dom'
 import { documentsApi } from './documents.api.js'
 import { ApiError } from '../../lib/api/errors.js'
 import DocumentEditor from './DocumentEditor.jsx'
@@ -27,6 +27,8 @@ function DocumentPage() {
 }
 
 function DocumentView({ documentId }) {
+  const navigate = useNavigate()
+  const [notice, setNotice] = useState('')
   const [document, setDocument] = useState(null)
   const [isLoading, setIsLoading] = useState(true)
   const [notAvailable, setNotAvailable] = useState(false)
@@ -77,6 +79,7 @@ function DocumentView({ documentId }) {
   if (isLoading) {
     return (
       <section className="documents-page" aria-busy="true">
+        {notice && <p role="status">{notice}</p>}
         <p role="status">Loading document…</p>
         <Link to="/documents">Back to documents</Link>
       </section>
@@ -87,6 +90,7 @@ function DocumentView({ documentId }) {
     return (
       <section className="documents-page">
         <h1>Document unavailable</h1>
+        {notice && <p role="status">{notice}</p>}
         <p>This document doesn&apos;t exist or you don&apos;t have access to it.</p>
         <Link to="/documents">Back to documents</Link>
       </section>
@@ -97,6 +101,7 @@ function DocumentView({ documentId }) {
     return (
       <section className="documents-page">
         <h1>Document</h1>
+        {notice && <p role="status">{notice}</p>}
         <p role="alert">We couldn&apos;t load this document. Please try again.</p>
         <div className="documents-actions">
           <button type="button" className="btn btn-secondary" onClick={retry}>
@@ -108,7 +113,21 @@ function DocumentView({ documentId }) {
     )
   }
 
-  return <DocumentEditor document={document} />
+  const handleLifecycleCompleted = (_updated, action, message) => {
+    if (action === 'remove') {
+      navigate('/documents', { replace: true, state: { lifecycleNotice: message } })
+      return
+    }
+    setNotice(message)
+    // Mutation responses omit effective access. GET again instead of merging
+    // old permissions or guessing editability from the resulting lifecycle state.
+    retry()
+  }
+
+  return <>
+    {notice && <p role="status">{notice}</p>}
+    <DocumentEditor document={document} onLifecycleCompleted={handleLifecycleCompleted} onRefresh={retry} />
+  </>
 }
 
 export default DocumentPage

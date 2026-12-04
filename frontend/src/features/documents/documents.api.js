@@ -68,6 +68,18 @@ export const documentsApi = {
     return api.get(`/documents/${documentId}`)
   },
 
+  trashDocument(documentId) {
+    return api.delete(`/documents/${documentId}`)
+  },
+
+  restoreDocument(documentId) {
+    return api.post(`/documents/${documentId}/restore`)
+  },
+
+  permanentlyRemoveDocument(documentId) {
+    return api.delete(`/documents/${documentId}/permanent`)
+  },
+
   /**
    * Update a document's title + content (F5.2 explicit save).
    *

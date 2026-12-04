@@ -1,7 +1,9 @@
 import { useEffect, useState } from 'react'
-import { Link, useNavigate, useSearchParams } from 'react-router-dom'
-import { documentsApi } from './documents.api.js'
+import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import CreateDocumentForm from './CreateDocumentForm.jsx'
+import { useAuth } from '../auth/auth.context.jsx'
+import DocumentLifecycleActions from './DocumentLifecycleActions.jsx'
+import { isDocumentOwner, loadDocumentPage } from './documentLifecycle.js'
 
 /**
  * Documents list page (F4.1 + F4.2).
@@ -18,7 +20,8 @@ import CreateDocumentForm from './CreateDocumentForm.jsx'
  * received page fullness (a full page means a next page may exist; Previous
  * is available for page > 1). No metadata is invented.
  *
- * All filtering/search/pagination happens server-side; the list state lives
+ * Search and state filtering use the backend. Personal trash selects owner
+ * rows across server pages before applying UI pagination. The list state lives
  * exclusively in React Router search params (never window.location). Invalid
  * URL values normalize safely without redirect loops: bad page → 1,
  * unsupported state → all.
@@ -37,7 +40,7 @@ const STATE_OPTIONS = [
 
 const STATE_LABELS = {
   ACTIVE: 'Active',
-  OWNER_TRASHED: 'In trash',
+  OWNER_TRASHED: 'In owner trash',
 }
 
 const dateFormatter = new Intl.DateTimeFormat(undefined, {
@@ -51,6 +54,7 @@ function formatAccessLabel(access) {
   const perm = access.permission
   const src = access.source
   if (perm === 'OWNER' && src === 'OWNER') return 'Owner'
+  if (perm === 'VIEWER' && src === 'OWNER') return 'Owner (read-only)'
   if (perm === 'EDITOR' && src === 'DIRECT') return 'Editor · Shared with you'
   if (perm === 'VIEWER' && src === 'DIRECT') return 'Viewer · Shared with you'
   if (perm === 'EDITOR' && src === 'WORKSPACE') return 'Editor · Workspace'
@@ -76,15 +80,14 @@ function parseListParams(searchParams) {
   const state = STATE_OPTIONS.some((o) => o.value === rawState && o.value !== '')
     ? rawState
     : ''
-  const page = /^\d+$/.test(rawPage)
-    ? Math.max(1, Number.parseInt(rawPage, 10))
-    : 1
+  const parsedPage = /^\d+$/.test(rawPage) ? Number(rawPage) : 1
+  const page = Number.isSafeInteger(parsedPage) && parsedPage > 0 ? parsedPage : 1
 
   return { search, state, page, rawSearch }
 }
 
 
-function DocumentListItems({ documents }) {
+function DocumentListItems({ documents, userId, disabled, onCompleted, onRefresh }) {
   return (
     <ul className="document-list">
       {documents.map((document) => {
@@ -101,6 +104,7 @@ function DocumentListItems({ documents }) {
                 {accessLabel && (
                   <span className="document-access">{accessLabel}</span>
                 )}
+                {document.ownerId === null && <span className="document-state">Workspace-managed (no personal owner)</span>}
                 {stateLabel && (
                   <span className="document-state">{stateLabel}</span>
                 )}
@@ -111,6 +115,8 @@ function DocumentListItems({ documents }) {
                 )}
               </span>
             </Link>
+            <DocumentLifecycleActions document={document} userId={userId} disabled={disabled}
+              onCompleted={onCompleted} onRefresh={onRefresh} />
           </li>
         )
       })}
@@ -121,6 +127,9 @@ function DocumentListItems({ documents }) {
 function DocumentsPage() {
   const [searchParams, setSearchParams] = useSearchParams()
   const navigate = useNavigate()
+  const { user } = useAuth()
+  const location = useLocation()
+  const [notice, setNotice] = useState(location.state?.lifecycleNotice ?? '')
   const { search, state, page, rawSearch } = parseListParams(searchParams)
   const [isCreateOpen, setIsCreateOpen] = useState(false)
 
@@ -144,26 +153,23 @@ function DocumentsPage() {
   // Last successfully loaded page — kept in state (updated via the
   // render-time adjustment pattern, not a ref) so a pagination/search
   // transition keeps the previous list visible instead of blanking.
-  const [lastGood, setLastGood] = useState([])
+  const [lastGood, setLastGood] = useState({ userId: null, documents: [] })
 
-  const listKey = `${search}\u0000${state}\u0000${page}\u0000${retryCount}`
+  const listKey = `${user?.id}\u0000${search}\u0000${state}\u0000${page}\u0000${retryCount}`
   const current = result && result.key === listKey ? result : null
-  if (current && !current.error && current.documents !== lastGood) {
-    setLastGood(current.documents)
+  if (current && !current.error && current.documents !== lastGood.documents) {
+    setLastGood({ userId: user?.id, documents: current.documents })
   }
 
   useEffect(() => {
     let cancelled = false
 
-    documentsApi
-      .listDocuments({ search, state, page, limit: PAGE_SIZE })
+    loadDocumentPage({ userId: user?.id, search, state, page, pageSize: PAGE_SIZE }, {
+      isCancelled: () => cancelled,
+    })
       .then((payload) => {
-        if (cancelled) return
-        // Backend contract: { documents: [...] } — no pagination metadata.
-        const documents = Array.isArray(payload?.documents)
-          ? payload.documents
-          : []
-        setResult({ key: listKey, documents, error: null })
+        if (cancelled || !payload) return
+        setResult({ key: listKey, ...payload, error: null })
       })
       .catch((err) => {
         if (cancelled) return
@@ -175,7 +181,7 @@ function DocumentsPage() {
     return () => {
       cancelled = true
     }
-  }, [listKey, search, state, page])
+  }, [listKey, search, state, page, user?.id])
 
   /** Update the URL list state; empty values are removed so the URL stays
    * minimal. Changing search/filter resets page to 1. */
@@ -247,8 +253,23 @@ function DocumentsPage() {
     navigate(`/documents/${createdDocument.id}`)
   }
 
+  const refreshAfterLifecycle = (_updated, _action, message) => {
+    if (message) setNotice(message)
+    setLastGood({ userId: user?.id, documents: [] })
+    setResult(null)
+    setRetryCount((count) => count + 1)
+    // Mutations change membership in the filtered collection; restart at a valid
+    // page rather than leaving an empty last page or skipping shifted records.
+    updateListParams({ page: '' }, { replace: true })
+  }
+
   const isFiltering = search.length > 0 || state !== ''
-  const documents = current?.documents ?? lastGood
+  const rows = current?.documents ?? (lastGood.userId === user?.id ? lastGood.documents : [])
+  // Do not temporarily expose other owners' rows under the personal Trash filter
+  // while preserving a previous result during a request transition.
+  const documents = state === 'OWNER_TRASHED'
+    ? rows.filter((document) => isDocumentOwner(document, user?.id) && document.documentState === 'OWNER_TRASHED')
+    : rows
   const hasError = Boolean(current?.error)
   // Loading = no result yet for the current URL state (first load, or a
   // param change whose response has not arrived). The previous page stays
@@ -258,7 +279,7 @@ function DocumentsPage() {
   const canGoPrevious = page > 1
   // Backend returns no pagination metadata: a full page is the only safe
   // signal that another page may exist.
-  const canGoNext = !hasError && documents.length === PAGE_SIZE
+  const canGoNext = !hasError && Boolean(current?.hasNext)
 
   const isEmptyNoDocuments =
     !isLoading && !hasError && !isFiltering && documents.length === 0
@@ -268,6 +289,8 @@ function DocumentsPage() {
   return (
     <section className="documents-page" aria-busy={isLoading || undefined}>
       <h1>Documents</h1>
+      {notice && <p role="status">{notice}</p>}
+      {state === 'OWNER_TRASHED' && <p>Personal trash: only documents you own.</p>}
 
       <div className="documents-actions documents-heading-actions">
         <button
@@ -328,8 +351,7 @@ function DocumentsPage() {
 
       {isEmptyNoDocuments && (
         <p>
-          You don&apos;t have any documents yet. Document creation is coming in
-          a later phase.
+          You don&apos;t have any documents yet. Create a document to get started.
         </p>
       )}
 
@@ -360,7 +382,8 @@ function DocumentsPage() {
         </>
       )}
 
-      {documents.length > 0 && <DocumentListItems documents={documents} />}
+      {documents.length > 0 && <DocumentListItems documents={documents} userId={user?.id} disabled={isLoading}
+        onCompleted={refreshAfterLifecycle} onRefresh={() => refreshAfterLifecycle()} />}
 
       {(canGoPrevious || canGoNext) && (
         <nav className="documents-pagination" aria-label="Documents pages">

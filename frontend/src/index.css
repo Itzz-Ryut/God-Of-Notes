@@ -1969,3 +1969,12 @@ body {
     font-size: 1rem;
   }
 }
+
+/* Personal document lifecycle controls reuse the existing button/dialog palette. */
+.lifecycle-actions { flex-wrap: wrap; gap: 0.5rem; }
+.document-item > .lifecycle-actions { margin: 0.5rem 0 0; }
+.lifecycle-dialog { position: relative; width: min(32rem, calc(100vw - 2rem)); max-width: 32rem; max-height: calc(100dvh - 2rem); overflow: auto; }
+.lifecycle-document-title { overflow-wrap: anywhere; font-weight: 600; }
+.lifecycle-dialog .share-confirm-actions { flex-wrap: wrap; }
+.lifecycle-actions .btn, .lifecycle-dialog .btn { white-space: normal; max-width: 100%; }
+.document-editor-header-top { flex-wrap: wrap; }
