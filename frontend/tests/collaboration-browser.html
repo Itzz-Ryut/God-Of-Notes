@@ -1,0 +1,90 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Collaboration binding regression</title></head>
+<body data-result="running"><h1>Collaboration binding regression</h1><pre id="results"></pre><div id="editor"></div>
+<script type="module">
+import * as Y from 'yjs'
+import { createElement, useEffect, useState } from 'react'
+import { createRoot } from 'react-dom/client'
+import { useDocumentCollaboration } from '/src/lib/collab/useDocumentCollaboration.js'
+import { EditorState } from 'prosemirror-state'
+import { EditorView } from 'prosemirror-view'
+import { ySyncPlugin, ySyncPluginKey, yUndoPlugin, undo, redo, prosemirrorJSONToYXmlFragment } from 'y-prosemirror'
+import { editorSchema } from '/src/features/documents/prosemirrorSchema.js'
+import { CollaborationSession } from '/src/lib/collab/session.js'
+import { presenceKey, presencePlugin } from '/src/lib/collab/presence.js'
+const results = document.querySelector('#results'), mount = document.querySelector('#editor')
+const check = (condition, message) => { if (!condition) throw new Error(message); results.textContent += `PASS ${message}\n` }
+const socket = {
+  connected: true, handlers: new Map(), sent: [],
+  on(e, fn) { this.handlers.set(e, fn) }, off(e) { this.handlers.delete(e) },
+  emit(e, p) { this.sent.push({ event: e, ...p }) }, disconnect() { this.connected = false },
+  receive(e, p) { this.handlers.get(e)?.(p) },
+}
+const seed = text => {
+  const doc = new Y.Doc()
+  prosemirrorJSONToYXmlFragment(editorSchema, { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text }] }] }, doc.getXmlFragment('prosemirror'))
+  return doc
+}
+const initial = seed('original'), reset = seed('authoritative')
+const session = new CollaborationSession({ socket, documentId: 'browser-test', userId: 'test', onChange: () => {} })
+let view, editable = true
+function bind(doc) {
+  return new EditorView(mount, {
+    state: EditorState.create({ schema: editorSchema, plugins: [ySyncPlugin(doc.getXmlFragment('prosemirror')), yUndoPlugin(), presencePlugin('test')] }),
+    editable: () => editable,
+    dispatchTransaction(tr) {
+      if (tr.docChanged && !editable && !tr.getMeta(ySyncPluginKey)) return
+      this.updateState(this.state.apply(tr))
+    },
+  })
+}
+function acknowledge() {
+  const entry = socket.sent.filter(e => e.event === 'document:update').at(-1)
+  Y.applyUpdate(initial, entry.update)
+  socket.receive('document:update:accepted', { ...entry, committed: true })
+}
+try {
+  socket.receive('document:joined', { documentId: 'browser-test', capability: 'EDIT' })
+  socket.receive('document:synced', { documentId: 'browser-test', protocolVersion: 2, epoch: 'one', crdt: Y.encodeStateAsUpdate(initial) })
+  view = bind(session.state.ydoc)
+  check(view.state.doc.textContent === 'original', 'initial XmlFragment binds to the editor')
+  view.dispatch(view.state.tr.insertText('new ', 1))
+  check(session.pending.length === 1 && session.snapshot().content[0].content[0].text === 'new original', 'editor changes reach the V2 persistence queue')
+  acknowledge()
+  check(session.state.phase === 'saved', 'matching persistence acknowledgement marks saved')
+  undo(view.state)
+  check(view.state.doc.textContent === 'original', 'collaborative undo updates the binding')
+  acknowledge(); redo(view.state); acknowledge()
+  check(view.state.doc.textContent === 'new original', 'collaborative redo preserves content')
+  editable = false
+  const vector = Y.encodeStateVector(initial)
+  initial.getXmlFragment('prosemirror').get(0).get(0).insert(0, 'remote ')
+  socket.receive('document:update:accepted', { documentId: 'browser-test', epoch: 'one', updateId: 'remote', update: Y.encodeStateAsUpdate(initial, vector), committed: true })
+  check(view.state.doc.textContent === 'remote new original' && !session.pending.length, 'read-only bindings receive remote changes without echo')
+  view.dispatch(view.state.tr.setMeta(presenceKey, [{ userId: 'peer', username: 'Peer', identityColor: '#123456', cursorPosition: { blockIndex: 0, textOffset: 2 } }]))
+  check(mount.querySelector('[aria-label="Peer cursor"]'), 'server presence renders a colored collaborator cursor')
+  editable = true
+  view.dispatch(view.state.tr.insertText('unsaved ', 1))
+  const oldDoc = session.state.ydoc, oldView = view
+  socket.receive('document:synced', { documentId: 'browser-test', protocolVersion: 2, epoch: 'two', crdt: Y.encodeStateAsUpdate(reset) })
+  view.destroy(); session.releaseDocument(oldDoc); editable = false; view = bind(session.state.ydoc)
+  check(oldView.isDestroyed && view.state.doc.textContent === 'authoritative' && session.state.recovery.content.content[0].content[0].text.includes('unsaved'), 'reset replaces obsolete bindings and preserves the unsaved draft separately')
+  check(!globalThis.Buffer, 'binary transport works without a Node Buffer global')
+  const probeMount = document.createElement('div'); document.body.append(probeMount)
+  const root = createRoot(probeMount)
+  let probeRenders = 0
+  function HookProbe() {
+    const state = useDocumentCollaboration('browser-test', null) // No identity: no network connection.
+    const [ticks, setTicks] = useState(0)
+    probeRenders++
+    useEffect(() => { setTicks(n => n + 1) }, [state.participants])
+    return createElement('span', null, String(ticks))
+  }
+  root.render(createElement(HookProbe))
+  await new Promise(resolve => setTimeout(resolve, 150))
+  root.unmount()
+  check(probeRenders >= 2 && probeRenders <= 3, 'connecting hook exposes stable presence state without render loops')
+  document.body.dataset.result = 'passed'
+} catch (error) { results.textContent += `FAIL ${error.stack}\n`; document.body.dataset.result = 'failed' }
+finally { view?.destroy(); session.stop(); initial.destroy(); reset.destroy() }
+</script></body></html>
