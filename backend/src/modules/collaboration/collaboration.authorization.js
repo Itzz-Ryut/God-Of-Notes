@@ -3,41 +3,13 @@ import {
   DOCUMENT_PERMISSIONS,
 } from "../authorization/authorization.service.js";
 
+import withTransaction from "../../database/transaction.js";
+
 import { findDocumentById } from "../documents/documents.repository.js";
 
-// ================================================================
-// 19.3 — Collaboration Authorization Boundary
-//
-// DECISION (binding for 19.3+):
-//   The EXISTING Step 16 authorization resolver is the ONLY source of
-//   permission truth: OWNER > direct permission > workspace-derived
-//   permission (association_state = ACTIVE). This module adds NO new
-//   permission model, NO SQL, and NO permission combination logic —
-//   it only:
-//     1. Maps the existing effective Document permission onto the
-//        collaboration access levels VIEW / EDIT / DENY.
-//     2. Gates collaboration on the EXISTING Document lifecycle
-//        (document_state = ACTIVE). resolveDocumentPermission returns
-//        OWNER for a trashed document's owner (existing, locked
-//        behavior — the HTTP update path enforces lifecycle itself);
-//        the collaboration layer must fail closed on top of it.
-//     3. Re-resolves authorization on EVERY authorization-sensitive
-//        call (join AND every edit). No permission is cached across
-//        operations, so revoked edit authority takes effect at the
-//        next mutation — the V1 mid-session revocation contract.
-//
-//   ACTOR BOUNDARY: the actor is a single server-side userId (from the
-//   authenticated session — authenticate.js sets req.user; the future
-//   transport handler passes only that userId). Client-supplied
-//   userId / ownerId / owner_id / role / workspaceId / permission /
-//   createdBy are NEVER accepted as parameters and therefore have NO
-//   authority. documentId is a resource selector only.
-//
-//   JOIN RULE: joining a collaboration session NEVER grants
-//   authorization. Room membership is an OUTPUT of a successful
-//   check, never an input.
-// ================================================================
-
+// HTTP and realtime consume the same lifecycle-aware resolver. ACTIVE preserves
+// owner > direct > workspace precedence. OWNER_TRASHED permits workspace editing
+// and personal owner viewing; ORPHANED denies normal access.
 const COLLABORATION_ACCESS = Object.freeze({
   VIEW: "VIEW",
   EDIT: "EDIT",
@@ -57,6 +29,11 @@ const isValidResourceId = (value) =>
 // VIEW / EDIT / DENY. Authorization MUST occur BEFORE any collaboration
 // state is exposed (join, initial sync, edit, persistence flush).
 const resolveCollaborationAccess = async (actorUserId, documentId, db) => {
+  if (!db) {
+    return withTransaction((client) =>
+      resolveCollaborationAccess(actorUserId, documentId, client),
+    );
+  }
   if (typeof actorUserId !== "string" || !isValidResourceId(actorUserId)) {
     return {
       access: COLLABORATION_ACCESS.DENY,
@@ -76,9 +53,7 @@ const resolveCollaborationAccess = async (actorUserId, documentId, db) => {
 
   const document = await findDocumentById(documentId, db);
 
-  // Lifecycle gate: collaboration (even viewing) is refused for any
-  // document that is not ACTIVE. The existing 17.8 lifecycle machine is
-  // reused; no second lifecycle model exists.
+  // Fail closed on missing or orphaned content.
   if (!document) {
     return {
       access: COLLABORATION_ACCESS.DENY,
@@ -87,7 +62,7 @@ const resolveCollaborationAccess = async (actorUserId, documentId, db) => {
     };
   }
 
-  if (document.document_state !== "ACTIVE") {
+  if (document.document_state === "ORPHANED") {
     return {
       access: COLLABORATION_ACCESS.DENY,
       permission: DOCUMENT_PERMISSIONS.NO_ACCESS,

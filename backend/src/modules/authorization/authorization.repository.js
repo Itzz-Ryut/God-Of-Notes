@@ -3,7 +3,7 @@ import pool from "../../database/pool.js";
 const findDocumentOwner = async (documentId, db = pool) => {
   const result = await db.query(
     `
-      SELECT owner_id
+      SELECT owner_id, document_state
       FROM documents
       WHERE id = $1
     `,
@@ -165,6 +165,10 @@ const deleteDocumentPermission = async (documentId, userId, db = pool) => {
   return result.rows[0] ?? null;
 };
 
+const deleteAllDocumentPermissions = async (documentId, db = pool) => {
+  await db.query("DELETE FROM document_permissions WHERE document_id = $1", [documentId]);
+};
+
 const findWorkspaceMemberRole = async (
   workspaceId,
   userId,
@@ -231,6 +235,7 @@ export {
   findDocumentPermission,
   updateDocumentPermission,
   deleteDocumentPermission,
+  deleteAllDocumentPermissions,
 
   findWorkspaceMemberRole,
   findWorkspaceDocumentAssociation,

@@ -53,6 +53,11 @@ const applyCrdtUpdate = (doc, updateBytes) => {
 
   try {
     Y.applyUpdate(doc, updateBytes);
+    // An update can be syntactically valid but require a rejected predecessor.
+    // Only staged documents reach this gate; pending changes must never be ACKed.
+    if (doc.store.pendingStructs || doc.store.pendingDs) {
+      return { ok: false, reason: "MISSING_DEPENDENCIES" };
+    }
     return { ok: true, reason: null };
   } catch {
     return { ok: false, reason: "invalid crdt payload" };
@@ -60,6 +65,17 @@ const applyCrdtUpdate = (doc, updateBytes) => {
 };
 
 const encodeFullState = (doc) => Y.encodeStateAsUpdate(doc);
+
+// Preserve CRDT identities while staging an edit before its database write.
+const cloneCrdtDocument = (doc) => {
+  const clone = new Y.Doc();
+  Y.applyUpdate(clone, Y.encodeStateAsUpdate(doc));
+  return clone;
+};
+
+const applyTrustedCrdtUpdate = (target, update) => {
+  Y.applyUpdate(target, update);
+};
 
 const reconcilePatchIntoLiveState = (doc, content) => {
   const check = validateContentSnapshot(content);
@@ -113,5 +129,7 @@ export {
   extractSnapshot,
   applyCrdtUpdate,
   encodeFullState,
+  cloneCrdtDocument,
+  applyTrustedCrdtUpdate,
   reconcilePatchIntoLiveState,
 };

@@ -1,7 +1,6 @@
+import { randomUUID } from "node:crypto";
 const buildRoomId = (documentId) => `doc:${documentId}`;
 
-const PERSISTENCE_DEBOUNCE_MS = 250;
-const PERSISTENCE_MAX_RETRIES = 2;
 
 class RealtimeSessionRegistry {
   constructor() {
@@ -18,21 +17,8 @@ class RealtimeSessionRegistry {
       roomId: buildRoomId(documentId),
       createdAt: Date.now(),
       connections: new Map(),
-      transient: {
-        persistence: {
-          debounceMs: PERSISTENCE_DEBOUNCE_MS,
-          retryLimit: PERSISTENCE_MAX_RETRIES,
-          debounceTimer: null,
-          dirty: false,
-          generation: 0,
-          persistedGeneration: 0,
-          flushInFlight: false,
-          flushingGeneration: 0,
-          retryCount: 0,
-          queuedFinalFlush: false,
-          waiters: [],
-        },
-      },
+      epoch: randomUUID(),
+      transient: {},
     };
     this.#sessions.set(documentId, session);
     return session;
@@ -47,6 +33,9 @@ class RealtimeSessionRegistry {
   }
 
   addConnection(documentId, connectionId, { socketId, userId, capability }) {
+    if (this.#connectionOwnership.has(connectionId)) {
+      throw new Error("Socket must leave its current document before joining");
+    }
     const session = this.ensureSession(documentId);
     const record = {
       connectionId,
@@ -118,121 +107,10 @@ class RealtimeSessionRegistry {
     session.transient.liveState = snapshot;
   }
 
-  getPersistenceState(documentId) {
-    return this.#sessions.get(documentId)?.transient.persistence ?? null;
-  }
-
-  markDirty(documentId) {
-    const session = this.ensureSession(documentId);
-    const persistence = session.transient.persistence;
-    persistence.generation += 1;
-    persistence.dirty = true;
-    return {
-      generation: persistence.generation,
-      dirty: persistence.dirty,
-    };
-  }
-
-  setDebounceTimer(documentId, timer) {
-    const persistence = this.getPersistenceState(documentId);
-    if (!persistence) return false;
-    if (persistence.debounceTimer) {
-      clearTimeout(persistence.debounceTimer);
-    }
-    persistence.debounceTimer = timer;
-    return true;
-  }
-
-  clearDebounceTimer(documentId) {
-    const persistence = this.getPersistenceState(documentId);
-    if (!persistence?.debounceTimer) return;
-    clearTimeout(persistence.debounceTimer);
-    persistence.debounceTimer = null;
-  }
-
-  beginFlush(documentId, generation) {
-    const persistence = this.getPersistenceState(documentId);
-    if (!persistence || persistence.flushInFlight) {
-      return { ok: false };
-    }
-    persistence.flushInFlight = true;
-    persistence.flushingGeneration = generation;
-    return { ok: true };
-  }
-
-  completeFlush(documentId, { ok, persistedGeneration, shouldRetry }) {
-    const persistence = this.getPersistenceState(documentId);
-    if (!persistence) {
-      return { destroyable: false, rerun: false };
-    }
-
-    persistence.flushInFlight = false;
-    persistence.flushingGeneration = 0;
-
-    if (ok) {
-      persistence.persistedGeneration = Math.max(
-        persistence.persistedGeneration,
-        persistedGeneration,
-      );
-      if (persistence.generation <= persistedGeneration) {
-        persistence.dirty = false;
-      }
-      persistence.retryCount = 0;
-    } else {
-      persistence.dirty = true;
-      if (shouldRetry) {
-        persistence.retryCount += 1;
-      }
-    }
-
-    const rerun = persistence.dirty && persistence.generation > persistence.persistedGeneration;
-    const destroyable =
-      persistence.queuedFinalFlush &&
-      !persistence.dirty &&
-      !persistence.flushInFlight;
-
-    return { destroyable, rerun };
-  }
-
-  queueFinalFlush(documentId) {
-    const persistence = this.getPersistenceState(documentId);
-    if (!persistence) return false;
-    persistence.queuedFinalFlush = true;
-    return true;
-  }
-
-  clearFinalFlush(documentId) {
-    const persistence = this.getPersistenceState(documentId);
-    if (!persistence) return;
-    persistence.queuedFinalFlush = false;
-  }
-
-  consumeRetryAllowance(documentId) {
-    const persistence = this.getPersistenceState(documentId);
-    if (!persistence) return false;
-    return persistence.retryCount < persistence.retryLimit;
-  }
-
-  addWaiter(documentId, waiter) {
-    const persistence = this.getPersistenceState(documentId);
-    if (!persistence) return false;
-    persistence.waiters.push(waiter);
-    return true;
-  }
-
-  resolveWaiters(documentId, payload) {
-    const persistence = this.getPersistenceState(documentId);
-    if (!persistence) return;
-    const waiters = persistence.waiters.splice(0, persistence.waiters.length);
-    for (const waiter of waiters) {
-      waiter(payload);
-    }
-  }
-
   destroySession(documentId) {
     const session = this.#sessions.get(documentId);
     if (!session) return false;
-    this.clearDebounceTimer(documentId);
+    session.transient.crdt?.destroy();
     for (const connectionId of session.connections.keys()) {
       this.#connectionOwnership.delete(connectionId);
     }

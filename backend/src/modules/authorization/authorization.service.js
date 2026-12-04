@@ -15,6 +15,7 @@ import {
 } from "./authorization.repository.js";
 
 import { findUserById } from "../users/users.repository.js";
+import withTransaction from "../../database/transaction.js";
 
 const DOCUMENT_PERMISSIONS = Object.freeze({
   OWNER: "OWNER",
@@ -37,10 +38,23 @@ const ACCESS_SOURCE = Object.freeze({
 });
 
 const resolveDocumentAccess = async (userId, documentId, db) => {
+  if (!db) {
+    return withTransaction((client) =>
+      resolveDocumentAccess(userId, documentId, client),
+    );
+  }
   const document = await findDocumentOwner(documentId, db);
 
-  if (!document) {
+  if (!document || document.document_state === "ORPHANED") {
     return null; // NO_ACCESS — never serialized
+  }
+
+  if (document.document_state === "OWNER_TRASHED") {
+    const permission = await findHighestWorkspaceDocumentPermission(documentId, userId, db);
+    if (permission) return { permission, source: ACCESS_SOURCE.WORKSPACE };
+    return document.owner_id === userId
+      ? { permission: DOCUMENT_PERMISSIONS.VIEWER, source: ACCESS_SOURCE.OWNER }
+      : null;
   }
 
   if (document.owner_id === userId) {
@@ -80,33 +94,8 @@ const resolveDocumentAccess = async (userId, documentId, db) => {
 };
 
 const resolveDocumentPermission = async (userId, documentId, db) => {
-  const document = await findDocumentOwner(documentId, db);
-
-  if (!document) {
-    return DOCUMENT_PERMISSIONS.NO_ACCESS;
-  }
-
-  if (document.owner_id === userId) {
-    return DOCUMENT_PERMISSIONS.OWNER;
-  }
-
-  const directPermission = await findDirectDocumentPermission(
-    documentId,
-    userId,
-    db,
-  );
-
-  if (directPermission) {
-    return directPermission;
-  }
-
-  const workspacePermission = await findHighestWorkspaceDocumentPermission(
-    documentId,
-    userId,
-    db,
-  );
-
-  return workspacePermission ?? DOCUMENT_PERMISSIONS.NO_ACCESS;
+  return (await resolveDocumentAccess(userId, documentId, db))?.permission
+    ?? DOCUMENT_PERMISSIONS.NO_ACCESS;
 };
 
 const hasDocumentPermission = (permission, requiredPermission) => {
@@ -123,6 +112,11 @@ const grantDocumentPermission = async (
   permission,
   db,
 ) => {
+  if (!db) {
+    return withTransaction((client) =>
+      grantDocumentPermission(actorUserId, documentId, targetUserId, permission, client),
+    );
+  }
   // 1. Document must exist
   const document = await findDocumentOwner(documentId, db);
 
@@ -141,6 +135,10 @@ const grantDocumentPermission = async (
       ERROR_CODES.FORBIDDEN,
       "Only the document owner can grant permissions",
     );
+  }
+
+  if (document.document_state !== "ACTIVE") {
+    throw new AppError(409, ERROR_CODES.CONFLICT, "Only ACTIVE documents accept direct grants");
   }
 
   // 3. Permission must be EDITOR or VIEWER
@@ -202,6 +200,11 @@ const updateDocumentPermission = async (
   permission,
   db,
 ) => {
+  if (!db) {
+    return withTransaction((client) =>
+      updateDocumentPermission(actorUserId, documentId, targetUserId, permission, client),
+    );
+  }
   // 1. Document must exist
   const document = await findDocumentOwner(documentId, db);
 
@@ -220,6 +223,10 @@ const updateDocumentPermission = async (
       ERROR_CODES.FORBIDDEN,
       "Only the document owner can update permissions",
     );
+  }
+
+  if (document.document_state !== "ACTIVE") {
+    throw new AppError(409, ERROR_CODES.CONFLICT, "Only ACTIVE documents accept direct grants");
   }
 
   // 3. Permission must be EDITOR or VIEWER
@@ -279,6 +286,11 @@ const revokeDocumentPermission = async (
   targetUserId,
   db,
 ) => {
+  if (!db) {
+    return withTransaction((client) =>
+      revokeDocumentPermission(actorUserId, documentId, targetUserId, client),
+    );
+  }
   // 1. Document must exist
   const document = await findDocumentOwner(documentId, db);
 

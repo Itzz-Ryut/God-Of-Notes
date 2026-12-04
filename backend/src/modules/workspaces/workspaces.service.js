@@ -31,7 +31,7 @@ import { validateDocumentId } from "../documents/documents.validation.js";
 
 import { findUserById } from "../users/users.repository.js";
 
-import { getWorkspaceMemberRole } from "../authorization/authorization.service.js";
+import { getWorkspaceMemberRole, canEditDocument } from "../authorization/authorization.service.js";
 
 import { validateCreateWorkspaceInput } from "./workspaces.validation.js";
 
@@ -192,7 +192,8 @@ export { getWorkspaceForUser };
 // ownerId/owner_id/userId/role/workspaceState/id/createdAt/updatedAt are
 // never consulted; the controller only extracts name/description.
 // ================================================================
-const updateWorkspaceForUser = async (user, workspaceId, { name, description }) => {
+const updateWorkspaceForUser = async (user, workspaceId, { name, description }, client) => {
+  if (!client) return withTransaction((client) => updateWorkspaceForUser(user, workspaceId, { name, description }, client));
   if (!user || typeof user.id !== "string") {
     throw new AppError(
       401,
@@ -202,12 +203,12 @@ const updateWorkspaceForUser = async (user, workspaceId, { name, description }) 
   }
 
   // 1. Repository retrieval (existing 18.2 primitive).
-  const workspace = await findWorkspaceById(workspaceId);
+  const workspace = await findWorkspaceById(workspaceId, client);
 
   // 2. Membership check on the REQUESTED workspace (existing authorization
   //    primitive). Nonexistent workspace and non-member deny identically.
   const role = workspace
-    ? await getWorkspaceMemberRole(user.id, workspace.id)
+    ? await getWorkspaceMemberRole(user.id, workspace.id, client)
     : null;
 
   if (!workspace || !role) {
@@ -238,7 +239,7 @@ const updateWorkspaceForUser = async (user, workspaceId, { name, description }) 
     workspaceId: workspace.id,
     name: normalizedName,
     description,
-  });
+  }, client);
 
   if (!updated) {
     throw new AppError(
@@ -288,11 +289,13 @@ export { updateWorkspaceForUser };
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-const transferWorkspaceOwnershipForUser = async (
-  user,
-  workspaceId,
-  { userId: recipientId } = {},
-) => {
+const transferWorkspaceOwnershipForUser = async (user, workspaceId, { userId: recipientId } = {}, client) => {
+  if (!client) {
+    return withTransaction((client) =>
+      transferWorkspaceOwnershipForUser(user, workspaceId, { userId: recipientId }, client),
+    );
+  }
+
   if (!user || typeof user.id !== "string") {
     throw new AppError(
       401,
@@ -322,12 +325,12 @@ const transferWorkspaceOwnershipForUser = async (
   }
 
   // 3. Repository retrieval (existing 18.2 primitive).
-  const workspace = await findWorkspaceById(workspaceId);
+  const workspace = await findWorkspaceById(workspaceId, client);
 
   // 4. Membership check on the REQUESTED workspace (existing authorization
   //    primitive). Nonexistent workspace and non-member deny identically.
   const actorRole = workspace
-    ? await getWorkspaceMemberRole(user.id, workspace.id)
+    ? await getWorkspaceMemberRole(user.id, workspace.id, client)
     : null;
 
   if (!workspace || !actorRole) {
@@ -407,7 +410,7 @@ const transferWorkspaceOwnershipForUser = async (
     }
 
     return transferred;
-  });
+  }, client);
 
   return {
     workspace: toPublicWorkspace(updated),
@@ -461,7 +464,7 @@ const UUID_RE =
 // membership in THAT workspace, ACTIVE state. Returns the workspace row.
 // Nonexistent workspace and non-member deny identically (403 FORBIDDEN,
 // no existence leak — matches 18.4/18.5/18.6).
-const requireWorkspaceForMembership = async (user, workspaceId) => {
+const requireWorkspaceForMembership = async (user, workspaceId, client) => {
   if (!user || typeof user.id !== "string") {
     throw new AppError(
       401,
@@ -470,10 +473,10 @@ const requireWorkspaceForMembership = async (user, workspaceId) => {
     );
   }
 
-  const workspace = await findWorkspaceById(workspaceId);
+  const workspace = await findWorkspaceById(workspaceId, client);
 
   const actorRole = workspace
-    ? await getWorkspaceMemberRole(user.id, workspace.id)
+    ? await getWorkspaceMemberRole(user.id, workspace.id, client)
     : null;
 
   if (!workspace || !actorRole) {
@@ -505,13 +508,15 @@ const requireValidTargetUserId = (targetUserId) => {
 // duplicate membership rows are ever produced (also enforced by
 // uq_workspace_members_workspace_user).
 // ---------------------------------------------------------------
-const addWorkspaceMemberForUser = async (
-  user,
-  workspaceId,
-  { userId: targetUserId, role } = {},
-) => {
+const addWorkspaceMemberForUser = async (user, workspaceId, { userId: targetUserId, role } = {}, client) => {
+  if (!client) {
+    return withTransaction((client) =>
+      addWorkspaceMemberForUser(user, workspaceId, { userId: targetUserId, role }, client),
+    );
+  }
+
   const { workspace, actorRole } =
-    await requireWorkspaceForMembership(user, workspaceId);
+    await requireWorkspaceForMembership(user, workspaceId, client);
 
   // Owner-only administration.
   if (actorRole !== "OWNER") {
@@ -532,7 +537,7 @@ const addWorkspaceMemberForUser = async (
   }
 
   // Target must be an existing User. No arbitrary user creation.
-  const targetUser = await findUserById(targetUserId);
+  const targetUser = await findUserById(targetUserId, client);
   if (!targetUser) {
     throw new AppError(
       400,
@@ -544,7 +549,7 @@ const addWorkspaceMemberForUser = async (
 
   // No duplicate membership rows. Reuse the 18.2 read primitive scoped to
   // the REQUESTED workspace (cross-workspace membership grants nothing).
-  const existing = await findWorkspaceMembership(workspace.id, targetUserId);
+  const existing = await findWorkspaceMembership(workspace.id, targetUserId, client);
   if (existing) {
     throw new AppError(
       409,
@@ -559,7 +564,7 @@ const addWorkspaceMemberForUser = async (
       workspaceId: workspace.id,
       userId: targetUserId,
       role,
-    });
+    }, client);
   } catch (err) {
     // Concurrent duplicate or trigger exception: surface as 409.
     if (err && (err.code === '23505' || err.message?.includes('trg_validate_workspace_owner_membership') || err.message?.includes('uq_workspace_members_workspace_user') || err.message?.includes('unique_violation') || err.message?.includes('duplicate key') || err.code === '23514')) {
@@ -608,9 +613,15 @@ const listWorkspaceMembersForUser = async (user, workspaceId) => {
 // cannot leave directly — ownership must be transferred first via 18.6,
 // after which the demoted owner (EDITOR) may leave.
 // ---------------------------------------------------------------
-const leaveWorkspaceForUser = async (user, workspaceId) => {
+const leaveWorkspaceForUser = async (user, workspaceId, client) => {
+  if (!client) {
+    return withTransaction((client) =>
+      leaveWorkspaceForUser(user, workspaceId, client),
+    );
+  }
+
   const { workspace, actorRole } =
-    await requireWorkspaceForMembership(user, workspaceId);
+    await requireWorkspaceForMembership(user, workspaceId, client);
 
   if (actorRole === "OWNER") {
     throw new AppError(403, ERROR_CODES.FORBIDDEN, "Access denied");
@@ -619,7 +630,7 @@ const leaveWorkspaceForUser = async (user, workspaceId) => {
   const removed = await deleteWorkspaceMember({
     workspaceId: workspace.id,
     userId: user.id,
-  });
+  }, client);
 
   if (!removed) {
     throw new AppError(403, ERROR_CODES.FORBIDDEN, "Access denied");
@@ -633,9 +644,15 @@ const leaveWorkspaceForUser = async (user, workspaceId) => {
 // REQUESTED workspace. The OWNER cannot be removed (self-removal =
 // owner removal). A member cannot remove another member.
 // ---------------------------------------------------------------
-const removeWorkspaceMemberForUser = async (user, workspaceId, targetUserId) => {
+const removeWorkspaceMemberForUser = async (user, workspaceId, targetUserId, client) => {
+  if (!client) {
+    return withTransaction((client) =>
+      removeWorkspaceMemberForUser(user, workspaceId, targetUserId, client),
+    );
+  }
+
   const { workspace, actorRole } =
-    await requireWorkspaceForMembership(user, workspaceId);
+    await requireWorkspaceForMembership(user, workspaceId, client);
 
   if (actorRole !== "OWNER") {
     throw new AppError(403, ERROR_CODES.FORBIDDEN, "Access denied");
@@ -646,7 +663,7 @@ const removeWorkspaceMemberForUser = async (user, workspaceId, targetUserId) => 
   // The target membership MUST exist in THIS workspace. Nonexistent
   // user / external user / non-member deny identically (403) — no
   // cross-workspace manipulation, no existence leak.
-  const membership = await findWorkspaceMembership(workspace.id, targetUserId);
+  const membership = await findWorkspaceMembership(workspace.id, targetUserId, client);
 
   if (!membership) {
     throw new AppError(403, ERROR_CODES.FORBIDDEN, "Access denied");
@@ -661,7 +678,7 @@ const removeWorkspaceMemberForUser = async (user, workspaceId, targetUserId) => 
   const removed = await deleteWorkspaceMember({
     workspaceId: workspace.id,
     userId: targetUserId,
-  });
+  }, client);
 
   if (!removed) {
     throw new AppError(403, ERROR_CODES.FORBIDDEN, "Access denied");
@@ -676,14 +693,15 @@ const removeWorkspaceMemberForUser = async (user, workspaceId, targetUserId) => 
 // never arbitrary strings. The OWNER's role is NEVER changed through
 // ordinary role management (ownership transfer remains 18.6).
 // ---------------------------------------------------------------
-const updateWorkspaceMemberRoleForUser = async (
-  user,
-  workspaceId,
-  targetUserId,
-  { role } = {},
-) => {
+const updateWorkspaceMemberRoleForUser = async (user, workspaceId, targetUserId, { role } = {}, client) => {
+  if (!client) {
+    return withTransaction((client) =>
+      updateWorkspaceMemberRoleForUser(user, workspaceId, targetUserId, { role }, client),
+    );
+  }
+
   const { workspace, actorRole } =
-    await requireWorkspaceForMembership(user, workspaceId);
+    await requireWorkspaceForMembership(user, workspaceId, client);
 
   if (actorRole !== "OWNER") {
     throw new AppError(403, ERROR_CODES.FORBIDDEN, "Access denied");
@@ -701,7 +719,7 @@ const updateWorkspaceMemberRoleForUser = async (
   }
 
   // Target must be a member of the REQUESTED workspace.
-  const membership = await findWorkspaceMembership(workspace.id, targetUserId);
+  const membership = await findWorkspaceMembership(workspace.id, targetUserId, client);
 
   if (!membership) {
     throw new AppError(403, ERROR_CODES.FORBIDDEN, "Access denied");
@@ -716,7 +734,7 @@ const updateWorkspaceMemberRoleForUser = async (
     workspaceId: workspace.id,
     userId: targetUserId,
     role,
-  });
+  }, client);
 
   if (!updated) {
     throw new AppError(
@@ -726,7 +744,7 @@ const updateWorkspaceMemberRoleForUser = async (
     );
   }
 
-  const targetUser = await findUserById(targetUserId);
+  const targetUser = await findUserById(targetUserId, client);
 
   return {
     member: toPublicWorkspaceMember({
@@ -737,53 +755,14 @@ const updateWorkspaceMemberRoleForUser = async (
   };
 };
 
-// ================================================================
-// 18.8 Workspace <-> Document association management. Fulfills:
-//   route -> authenticate -> validateUUID -> thin controller -> service ->
-//   requireWorkspaceForMembership (member + ACTIVE workspace, 403 no-leak)
-//   -> OWNER/EDITOR role gate -> repository (persistence-only) ->
-//   public association mapper -> response.
-//
-// AUTHORIZATION: actor comes solely from req.user.id; the workspace comes
-// solely from the validated :workspaceId route param; the document target
-// comes solely from the route param / body documentId. userId / ownerId /
-// owner_id / role / workspaceState / workspace_id in query or body are
-// NEVER read and have no authority.
-//
-// ROLE GATE: OWNER and EDITOR may manage associations; VIEWER and
-// non-members receive the same 403 FORBIDDEN (no existence leak).
-//
-// DOCUMENT ELIGIBILITY (18.8 decision, consistent with existing 17.x
-// lifecycle — no redesign): normal association requires the document to
-// exist and be document_state = 'ACTIVE'.
-//   ORPHANED      -> 409 CONFLICT. The ONLY path out of ORPHANED is the
-//                    17.8 adoption flow (Workspace OWNER, owner_id stays
-//                    NULL) — normal add must never adopt.
-//   OWNER_TRASHED -> 409 CONFLICT. Restoring the document itself is an
-//                    owner-only document lifecycle action; associating a
-//                    trashed document through a workspace would grant
-//                    workspace-derived access inconsistent with the
-//                    trashed contract.
-// An ownerless but ACTIVE (workspace-managed) document remains addable.
-//
-// DOCUMENT/ASSOCIATION SEPARATION: these operations write ONLY
-// workspace_documents. documents.document_state / owner_id /
-// created_by / content and document_permissions are never touched.
-// Workspace-derived document authorization changes naturally with the
-// association state (ACTIVE grants, WORKSPACE_TRASHED does not) via the
-// existing authorization module. No orphan logic is implemented here —
-// orphaning happens only inside the 17.8 owner-removal lifecycle.
-//
-// TRASHED WORKSPACE FREEZE: requireWorkspaceForMembership denies all
-// three operations while workspace_state = 'TRASHED'; the workspace is
-// never implicitly restored.
-// ================================================================
-
+// Association managers must belong to an ACTIVE workspace. Removing the final
+// active association classifies ownerless content. Orphans require adoption;
+// ordinary add/restore cannot recover them. See LIFECYCLE_CONTRACT.md.
 const ASSOCIATION_MANAGER_ROLES = Object.freeze(["OWNER", "EDITOR"]);
 
-const requireAssociationManager = async (user, workspaceId) => {
+const requireAssociationManager = async (user, workspaceId, client) => {
   const { workspace, actorRole } =
-    await requireWorkspaceForMembership(user, workspaceId);
+    await requireWorkspaceForMembership(user, workspaceId, client);
 
   if (!ASSOCIATION_MANAGER_ROLES.includes(actorRole)) {
     throw new AppError(403, ERROR_CODES.FORBIDDEN, "Access denied");
@@ -798,7 +777,13 @@ const requireAssociationManager = async (user, workspaceId) => {
 // reactivated in place via the existing unique-indexed upsert primitive
 // (the same primitive 17.8 adoption uses). owner_id / document_state are
 // never modified.
-const addWorkspaceDocumentForUser = async (user, workspaceId, documentId) => {
+const addWorkspaceDocumentForUser = async (user, workspaceId, documentId, client) => {
+  if (!client) {
+    return withTransaction((client) =>
+      addWorkspaceDocumentForUser(user, workspaceId, documentId, client),
+    );
+  }
+
   if (!user || typeof user.id !== "string") {
     throw new AppError(
       401,
@@ -809,11 +794,11 @@ const addWorkspaceDocumentForUser = async (user, workspaceId, documentId) => {
 
   validateDocumentId(documentId);
 
-  const workspace = await requireAssociationManager(user, workspaceId);
+  const workspace = await requireAssociationManager(user, workspaceId, client);
 
   // Target document must exist in the documents table (404, no state
   // inference from absence — matches the document lifecycle convention).
-  const document = await findDocumentById(documentId);
+  const document = await findDocumentById(documentId, client);
 
   if (!document) {
     throw new AppError(
@@ -832,6 +817,11 @@ const addWorkspaceDocumentForUser = async (user, workspaceId, documentId) => {
     );
   }
 
+  // LC-D11: destination management and source-document editing are independent.
+  if (!(await canEditDocument(user.id, documentId, client))) {
+    throw new AppError(403, ERROR_CODES.FORBIDDEN, "Document owner or effective EDITOR permission is required to attach");
+  }
+
   // Upsert on uq_workspace_documents_workspace_document: creates missing,
   // reactivates WORKSPACE_TRASHED, returns the existing row unchanged for
   // an already-ACTIVE association. One row per pair, always.
@@ -839,6 +829,7 @@ const addWorkspaceDocumentForUser = async (user, workspaceId, documentId) => {
     workspace.id,
     documentId,
     user.id,
+    client,
   );
 
   if (!association) {
@@ -857,8 +848,14 @@ const addWorkspaceDocumentForUser = async (user, workspaceId, documentId) => {
 // 18.8 Remove (association trash): DELETE
 // /api/workspaces/:workspaceId/documents/:documentId. ACTIVE ->
 // WORKSPACE_TRASHED only. The document itself (state/owner/content) and
-// direct document_permissions are untouched.
-const removeWorkspaceDocumentForUser = async (user, workspaceId, documentId) => {
+// direct document_permissions are untouched for owned documents.
+const removeWorkspaceDocumentForUser = async (user, workspaceId, documentId, client) => {
+  if (!client) {
+    return withTransaction((client) =>
+      removeWorkspaceDocumentForUser(user, workspaceId, documentId, client),
+    );
+  }
+
   if (!user || typeof user.id !== "string") {
     throw new AppError(
       401,
@@ -869,12 +866,13 @@ const removeWorkspaceDocumentForUser = async (user, workspaceId, documentId) => 
 
   validateDocumentId(documentId);
 
-  const workspace = await requireAssociationManager(user, workspaceId);
+  const workspace = await requireAssociationManager(user, workspaceId, client);
 
   // Association must exist in THIS workspace (404) and be ACTIVE (409).
   const association = await findWorkspaceDocumentAssociationById(
     workspace.id,
     documentId,
+    client,
   );
 
   if (!association) {
@@ -898,7 +896,7 @@ const removeWorkspaceDocumentForUser = async (user, workspaceId, documentId) => 
     documentId,
     fromState: "ACTIVE",
     toState: "WORKSPACE_TRASHED",
-  });
+  }, client);
 
   if (!trashed) {
     throw new AppError(
@@ -906,6 +904,11 @@ const removeWorkspaceDocumentForUser = async (user, workspaceId, documentId) => 
       ERROR_CODES.CONFLICT,
       "Workspace document association could not be trashed",
     );
+  }
+
+  const document = await findDocumentById(documentId, client);
+  if (document?.owner_id === null) {
+    await applyOwnerlessLifecycleWithClient(documentId, client);
   }
 
   return {
@@ -917,11 +920,13 @@ const removeWorkspaceDocumentForUser = async (user, workspaceId, documentId) => 
 // /api/workspaces/:workspaceId/documents/:documentId/restore.
 // WORKSPACE_TRASHED -> ACTIVE only. Does NOT restore the Workspace and
 // does NOT restore the Document — only the association row.
-const restoreWorkspaceDocumentForUser = async (
-  user,
-  workspaceId,
-  documentId,
-) => {
+const restoreWorkspaceDocumentForUser = async (user, workspaceId, documentId, client) => {
+  if (!client) {
+    return withTransaction((client) =>
+      restoreWorkspaceDocumentForUser(user, workspaceId, documentId, client),
+    );
+  }
+
   if (!user || typeof user.id !== "string") {
     throw new AppError(
       401,
@@ -932,11 +937,17 @@ const restoreWorkspaceDocumentForUser = async (
 
   validateDocumentId(documentId);
 
-  const workspace = await requireAssociationManager(user, workspaceId);
+  const workspace = await requireAssociationManager(user, workspaceId, client);
+
+  const document = await findDocumentById(documentId, client);
+  if (!document || document.document_state === "ORPHANED") {
+    throw new AppError(409, ERROR_CODES.CONFLICT, "Orphan recovery requires explicit adoption");
+  }
 
   const association = await findWorkspaceDocumentAssociationById(
     workspace.id,
     documentId,
+    client,
   );
 
   if (!association) {
@@ -960,7 +971,7 @@ const restoreWorkspaceDocumentForUser = async (
     documentId,
     fromState: "WORKSPACE_TRASHED",
     toState: "ACTIVE",
-  });
+  }, client);
 
   if (!restored) {
     throw new AppError(
@@ -1002,7 +1013,7 @@ const restoreWorkspaceDocumentForUser = async (
 // non-member (and nonexistent workspace) all deny 403 regardless of the
 // workspace's state, while the OWNER reaches the state-transition logic
 // (where a valid OWNER with the wrong state produces a 409).
-const requireWorkspaceOwner = async (user, workspaceId) => {
+const requireWorkspaceOwner = async (user, workspaceId, client) => {
   if (!user || typeof user.id !== "string") {
     throw new AppError(
       401,
@@ -1011,10 +1022,10 @@ const requireWorkspaceOwner = async (user, workspaceId) => {
     );
   }
 
-  const workspace = await findWorkspaceById(workspaceId);
+  const workspace = await findWorkspaceById(workspaceId, client);
 
   const actorRole = workspace
-    ? await getWorkspaceMemberRole(user.id, workspace.id)
+    ? await getWorkspaceMemberRole(user.id, workspace.id, client)
     : null;
 
   // Nonexistent workspace and non-OWNER deny identically (403) — no
@@ -1028,8 +1039,14 @@ const requireWorkspaceOwner = async (user, workspaceId) => {
 };
 
 // Trash: ACTIVE -> TRASHED. OWNER only.
-const trashWorkspaceForUser = async (user, workspaceId) => {
-  const workspace = await requireWorkspaceOwner(user, workspaceId);
+const trashWorkspaceForUser = async (user, workspaceId, client) => {
+  if (!client) {
+    return withTransaction((client) =>
+      trashWorkspaceForUser(user, workspaceId, client),
+    );
+  }
+
+  const workspace = await requireWorkspaceOwner(user, workspaceId, client);
 
   if (workspace.workspace_state !== "ACTIVE") {
     throw new AppError(
@@ -1043,7 +1060,7 @@ const trashWorkspaceForUser = async (user, workspaceId) => {
     workspaceId: workspace.id,
     fromState: "ACTIVE",
     toState: "TRASHED",
-  });
+  }, client);
 
   if (!trashed) {
     throw new AppError(
@@ -1059,8 +1076,14 @@ const trashWorkspaceForUser = async (user, workspaceId) => {
 };
 
 // Restore: TRASHED -> ACTIVE. OWNER only.
-const restoreWorkspaceForUser = async (user, workspaceId) => {
-  const workspace = await requireWorkspaceOwner(user, workspaceId);
+const restoreWorkspaceForUser = async (user, workspaceId, client) => {
+  if (!client) {
+    return withTransaction((client) =>
+      restoreWorkspaceForUser(user, workspaceId, client),
+    );
+  }
+
+  const workspace = await requireWorkspaceOwner(user, workspaceId, client);
 
   if (workspace.workspace_state !== "TRASHED") {
     throw new AppError(
@@ -1074,7 +1097,7 @@ const restoreWorkspaceForUser = async (user, workspaceId) => {
     workspaceId: workspace.id,
     fromState: "TRASHED",
     toState: "ACTIVE",
-  });
+  }, client);
 
   if (!restored) {
     throw new AppError(
@@ -1124,8 +1147,14 @@ const restoreWorkspaceForUser = async (user, workspaceId) => {
 // Owned documents are never touched, so their owner_id/content/state survive
 // unchanged.
 // ================================================================
-const permanentlyDeleteWorkspaceForUser = async (user, workspaceId) => {
-  const workspace = await requireWorkspaceOwner(user, workspaceId);
+const permanentlyDeleteWorkspaceForUser = async (user, workspaceId, client) => {
+  if (!client) {
+    return withTransaction((client) =>
+      permanentlyDeleteWorkspaceForUser(user, workspaceId, client),
+    );
+  }
+
+  const workspace = await requireWorkspaceOwner(user, workspaceId, client);
 
   if (workspace.workspace_state !== "TRASHED") {
     throw new AppError(
@@ -1163,7 +1192,7 @@ const permanentlyDeleteWorkspaceForUser = async (user, workspaceId) => {
     }
 
     return { message: "Workspace permanently deleted" };
-  });
+  }, client);
 };
 
 // ---------------------------------------------------------------

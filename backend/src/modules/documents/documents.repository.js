@@ -118,7 +118,7 @@ const markDocumentOrphaned = async (documentId, db = pool) => {
       UPDATE documents
       SET
         document_state = 'ORPHANED',
-        orphaned_at = NOW(),
+        orphaned_at = clock_timestamp(),
         updated_at = NOW()
       WHERE id = $1
         AND (document_state <> 'ORPHANED' OR orphaned_at IS NULL)
@@ -191,6 +191,7 @@ const adoptOrphanedDocument = async (documentId, db = pool) => {
       WHERE id = $1
         AND document_state = 'ORPHANED'
         AND owner_id IS NULL
+        AND orphaned_at > clock_timestamp() - INTERVAL '7 days'
       RETURNING
         id,
         title,
@@ -217,6 +218,7 @@ const updateDocument = async (documentId, { title, content }, db = pool) => {
         content = $2,
         updated_at = NOW()
       WHERE id = $3
+        AND document_state IN ('ACTIVE', 'OWNER_TRASHED')
       RETURNING
         id,
         title,
@@ -239,6 +241,7 @@ const updateDocumentState = async (documentId, documentState, db = pool) => {
       UPDATE documents
       SET
         document_state = $1,
+        orphaned_at = NULL,
         updated_at = NOW()
       WHERE id = $2
       RETURNING
@@ -272,7 +275,7 @@ const deleteExpiredOrphanedDocuments = async (db = pool) => {
       DELETE FROM documents
       WHERE document_state = 'ORPHANED'
         AND orphaned_at IS NOT NULL
-        AND orphaned_at <= NOW() - INTERVAL '7 days'
+        AND orphaned_at <= clock_timestamp() - INTERVAL '7 days'
       RETURNING id
     `,
   );
@@ -319,8 +322,8 @@ const listAccessibleDocuments = async (
         d.updated_at,
         (
           SELECT CASE
-            WHEN d.owner_id = $1 THEN jsonb_build_object('permission', 'OWNER', 'source', 'OWNER')
-            WHEN EXISTS (SELECT 1 FROM document_permissions dp WHERE dp.document_id = d.id AND dp.user_id = $1) THEN
+            WHEN d.owner_id = $1 AND d.document_state = 'ACTIVE' THEN jsonb_build_object('permission', 'OWNER', 'source', 'OWNER')
+            WHEN d.document_state = 'ACTIVE' AND EXISTS (SELECT 1 FROM document_permissions dp WHERE dp.document_id = d.id AND dp.user_id = $1) THEN
               (SELECT jsonb_build_object('permission', dp2.permission, 'source', 'DIRECT')
                FROM document_permissions dp2 WHERE dp2.document_id = d.id AND dp2.user_id = $1 LIMIT 1)
             WHEN EXISTS (
@@ -337,6 +340,7 @@ const listAccessibleDocuments = async (
               INNER JOIN workspaces ws2 ON ws2.id = wm2.workspace_id
               WHERE wm2.user_id = $1 AND wd2.document_id = d.id AND wd2.association_state = 'ACTIVE' AND ws2.workspace_state = 'ACTIVE'
               ORDER BY CASE WHEN wm2.role IN ('OWNER', 'EDITOR') THEN 2 ELSE 1 END DESC LIMIT 1)
+            WHEN d.owner_id = $1 THEN jsonb_build_object('permission', 'VIEWER', 'source', 'OWNER')
           END
         ) AS access
       FROM documents d
@@ -349,6 +353,7 @@ const listAccessibleDocuments = async (
             FROM document_permissions dp
             WHERE dp.document_id = d.id
               AND dp.user_id = $1
+              AND d.document_state = 'ACTIVE'
           )
           OR EXISTS (
             SELECT 1

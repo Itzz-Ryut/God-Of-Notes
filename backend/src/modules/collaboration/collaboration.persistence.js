@@ -1,5 +1,7 @@
+import { canEditDocument } from "../authorization/authorization.service.js";
+import withTransaction from "../../database/transaction.js";
 import {
-  findDocumentById,
+  findDocumentByIdForUpdate,
   updateDocument,
 } from "../documents/documents.repository.js";
 
@@ -107,49 +109,30 @@ const serializeCollaborationState = (state) => {
   };
 };
 
-// Persistence cadence decision: the realtime layer calls this function
-// explicitly (event-driven flush — on debounced edit quiescence and on
-// session end). NO timer lives here and there is NO per-operation write.
-// The cadence POLICY belongs to the 19.3 transport layer; this boundary
-// only guarantees that each call persists the caller's CURRENT merged
-// state atomically or fails loudly.
-//
-// Concurrent persistence / merged-state safety: in V1 there is exactly
-// ONE authoritative in-memory collaboration state per document (single
-// realtime process), and `state` must be a reference to that live state —
-// snapshots captured earlier and flushed later are forbidden by contract.
-// Independent snapshots can therefore never overwrite concurrent edits:
-// every write serializes the merged state as it exists at write time.
-//
-// REST PATCH interaction (locked rule, enforcement in 19.3): a REST PATCH
-// on a document with an ACTIVE collaboration session must be treated as
-// an incoming edit integrated into the CRDT (then persisted by the normal
-// flush), NOT as a blind content overwrite. While no session is active,
-// the existing PATCH path remains the sole writer and is unchanged here.
-// This module does not modify PATCH.
-//
-// Lifecycle interaction: persistence is refused for any document that is
-// not ACTIVE. OWNER_TRASHED / ORPHANED documents host no collaboration
-// sessions (join authorization already denies them) and their content is
-// never written by the collaboration path. No second lifecycle state
-// machine is created.
-//
-// Transaction boundary: a single-statement atomic UPDATE via the existing
-// documents repository primitive. On any failure the error propagates and
-// the caller MUST NOT report the state as durable. A failed persistence
-// leaves the previous authoritative snapshot untouched.
-const persistCollaborationState = async (documentId, state, db) => {
-  const document = await findDocumentById(documentId, db);
+// Accepted edits are persisted in the same transaction as current actor
+// authorization. OWNER_TRASHED permits workspace editors; ORPHANED denies all.
+// Actorless delayed snapshots are refused so a revoked session cannot flush.
+const persistCollaborationState = async (documentId, state, db, actorUserId) => {
+  if (!db) {
+    return withTransaction((client) =>
+      persistCollaborationState(documentId, state, client, actorUserId),
+    );
+  }
+  const document = await findDocumentByIdForUpdate(documentId, db);
 
   if (!document) {
     return { ok: false, reason: "DOCUMENT_NOT_FOUND" };
   }
 
-  if (document.document_state !== "ACTIVE") {
+  if (document.document_state === "ORPHANED") {
     return {
       ok: false,
       reason: `DOCUMENT_NOT_ACTIVE (${document.document_state})`,
     };
+  }
+
+  if (!actorUserId || !(await canEditDocument(actorUserId, documentId, db))) {
+    return { ok: false, reason: "EDIT_AUTHORIZATION_REQUIRED" };
   }
 
   const serialized = serializeCollaborationState(state);

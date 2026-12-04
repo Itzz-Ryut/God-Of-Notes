@@ -1,3 +1,4 @@
+import withTransaction, { afterCommit } from "../../../database/transaction.js";
 import { Server as SocketIOServer } from "socket.io";
 
 import { verifyRealtimeToken } from "./realtime.auth.js";
@@ -17,6 +18,7 @@ import {
   extractSnapshot,
   applyCrdtUpdate,
   encodeFullState,
+  cloneCrdtDocument,
   MAX_UPDATE_BYTES,
 } from "../collaboration.crdt.js";
 import { persistCollaborationState } from "../collaboration.persistence.js";
@@ -33,6 +35,7 @@ const COLLABORATION_EVENTS = Object.freeze({
   UPDATE: "document:update",
   UPDATE_ACCEPTED: "document:update:accepted",
   ERROR: "collaboration:error",
+  RESYNC_REQUIRED: "document:resync-required",
   // 19.8 — ephemeral presence / cursor layer
   PRESENCE_SYNC: "presence:sync",
   PRESENCE_JOINED: "presence:joined",
@@ -136,137 +139,52 @@ const decodeUpdate = (value) => {
   return null;
 };
 
-const schedulePersistenceFlush = (documentId) => {
-  const persistence = realtimeSessionRegistry.getPersistenceState(documentId);
-  if (!persistence) return;
-  realtimeSessionRegistry.clearDebounceTimer(documentId);
-  const timer = setTimeout(() => {
-    flushDocumentPersistence(documentId, { reason: "debounce" }).catch(() => {});
-  }, persistence.debounceMs);
-  realtimeSessionRegistry.setDebounceTimer(documentId, timer);
-};
-
-const flushDocumentPersistence = async (documentId, { reason = "debounce" } = {}) => {
+const finalizeSessionIfIdle = (documentId) => {
   const session = realtimeSessionRegistry.getSession(documentId);
-  const persistence = realtimeSessionRegistry.getPersistenceState(documentId);
-  const liveCrdt = realtimeSessionRegistry.getLiveCrdt(documentId);
-
-  if (!session || !persistence || !liveCrdt) {
-    return { ok: false, reason: "SESSION_UNAVAILABLE" };
-  }
-
-  realtimeSessionRegistry.clearDebounceTimer(documentId);
-
-  if (!persistence.dirty && reason !== "final") {
-    return { ok: true, skipped: true };
-  }
-
-  if (persistence.flushInFlight) {
-    if (reason === "final") {
-      persistence.queuedFinalFlush = true;
-      return new Promise((resolve) => {
-        realtimeSessionRegistry.addWaiter(documentId, resolve);
-      });
-    }
-    return { ok: false, reason: "FLUSH_IN_FLIGHT" };
-  }
-
-  const generation = persistence.generation;
-  const snapshot = extractSnapshot(liveCrdt);
-  realtimeSessionRegistry.replaceLiveState(documentId, snapshot);
-
-  if (!realtimeSessionRegistry.beginFlush(documentId, generation).ok) {
-    return { ok: false, reason: "FLUSH_IN_FLIGHT" };
-  }
-
-  const persisted = await persistCollaborationState(
-    documentId,
-    {
-      ...snapshot,
-      title: realtimeSessionRegistry.getDocumentTitle(documentId) ?? undefined,
-    },
-  ).catch((error) => ({
-    ok: false,
-    reason: error?.message ?? "PERSIST_THROW",
-    error,
-  }));
-
-  const stale = realtimeSessionRegistry.getPersistenceState(documentId)?.generation !== generation;
-  const retryAllowed = realtimeSessionRegistry.consumeRetryAllowance(documentId);
-  const completion = realtimeSessionRegistry.completeFlush(documentId, {
-    ok: persisted.ok,
-    persistedGeneration: generation,
-    shouldRetry: !persisted.ok && retryAllowed,
-  });
-
-  if (persisted.ok && stale) {
-    schedulePersistenceFlush(documentId);
-  }
-
-  if (!persisted.ok && persisted.reason?.startsWith?.("DOCUMENT_NOT_ACTIVE")) {
-    realtimeSessionRegistry.markDirty(documentId);
-  }
-
-  if (!persisted.ok && retryAllowed && reason !== "final") {
-    schedulePersistenceFlush(documentId);
-  }
-
-  if (!persisted.ok && !retryAllowed && reason === "final") {
-    realtimeSessionRegistry.resolveWaiters(documentId, { ok: false, reason: persisted.reason });
-    return { ok: false, reason: persisted.reason };
-  }
-
-  if (completion.rerun && (reason === "final" || persistence.queuedFinalFlush)) {
-    const rerun = await flushDocumentPersistence(documentId, { reason: "final" });
-    return rerun;
-  }
-
-  if (reason === "final") {
-    realtimeSessionRegistry.resolveWaiters(documentId, { ok: persisted.ok, reason: persisted.reason ?? null });
-  }
-
-  if (completion.destroyable) {
-    realtimeSessionRegistry.resolveWaiters(documentId, { ok: true, reason: null });
-  }
-
-  return {
-    ok: persisted.ok,
-    reason: persisted.reason ?? null,
-    stale,
-  };
-};
-
-const markDocumentDirty = (documentId) => {
-  realtimeSessionRegistry.markDirty(documentId);
-  schedulePersistenceFlush(documentId);
-};
-
-const finalizeSessionIfIdle = async (documentId) => {
-  const session = realtimeSessionRegistry.getSession(documentId);
-  if (!session || session.connections.size > 0) {
-    return { ok: true, cleaned: false };
-  }
-
-  const persistence = realtimeSessionRegistry.getPersistenceState(documentId);
-  if (!persistence) {
+  if (session && session.connections.size === 0) {
     realtimeSessionRegistry.destroySession(documentId);
-    return { ok: true, cleaned: true };
+    realtimePresenceRegistry.clearDocument(documentId);
   }
-
-  realtimeSessionRegistry.queueFinalFlush(documentId);
-  const result = await flushDocumentPersistence(documentId, { reason: "final" });
-  if (!result.ok) {
-    return { ok: false, cleaned: false, reason: result.reason };
-  }
-
-  realtimeSessionRegistry.clearFinalFlush(documentId);
-  realtimeSessionRegistry.destroySession(documentId);
-  // 19.8: presence/cursor state is ephemeral — dropped with the session.
-  realtimePresenceRegistry.clearDocument(documentId);
-  return { ok: true, cleaned: true };
 };
 
-const obtainAuthoritativeState = async (documentId) => {
+const activeTransports = new Set();
+const invalidateDocumentSession = (documentId, details = {}) => {
+  // Metadata only: no content is sent during recovery without fresh authorization.
+  for (const io of activeTransports) {
+    for (const socket of io.sockets.sockets.values()) {
+      if (socket.rooms.has(buildRoomId(documentId)) ||
+          realtimeSessionRegistry.getConnection(socket.id)?.documentId === documentId) {
+        socket.leave(buildRoomId(documentId));
+        socket.emit(COLLABORATION_EVENTS.RESYNC_REQUIRED, {
+          documentId, code: "PUBLICATION_FAILED", committed: true,
+          resyncRequired: true, ...details,
+        });
+      }
+    }
+  }
+  realtimeSessionRegistry.destroySession(documentId);
+  realtimePresenceRegistry.clearDocument(documentId);
+};
+
+const detachSocket = async (io, socket, keepDocumentId) => {
+  const connection = realtimeSessionRegistry.getConnection(socket.id);
+  realtimeSessionRegistry.removeConnection(socket.id);
+  // Repair even legacy/unregistered room memberships.
+  for (const room of [...socket.rooms]) {
+    if (typeof room === "string" && room.startsWith("doc:")) await socket.leave(room);
+  }
+  removePresenceForConnection(io, connection);
+  if (connection && connection.documentId !== keepDocumentId) finalizeSessionIfIdle(connection.documentId);
+  return connection?.documentId ?? null;
+};
+
+const requireResync = (socket, documentId, code, extra = {}) => {
+  socket.emit(COLLABORATION_EVENTS.RESYNC_REQUIRED, {
+    documentId, code, committed: false, resyncRequired: true, ...extra,
+  });
+};
+
+const obtainAuthoritativeState = async (documentId, client) => {
   const existing = realtimeSessionRegistry.getLiveCrdt(documentId);
   if (existing) {
     return {
@@ -278,7 +196,7 @@ const obtainAuthoritativeState = async (documentId) => {
 
   let document;
   try {
-    document = await findDocumentById(documentId);
+    document = await findDocumentById(documentId, client);
   } catch {
     return { state: null, crdt: null, error: "database read failure" };
   }
@@ -301,13 +219,50 @@ const obtainAuthoritativeState = async (documentId) => {
   return { state: seeded.state, crdt: seeded.crdt, error: null };
 };
 
-const attachRealtimeTransport = (httpServer) => {
+// Inspect actual recipients, then send individually. Room membership and stale
+// registry entries are never sufficient authority for content delivery.
+const publishAuthorized = async (io, documentId, event, payload, client) => {
+  const recipients = [];
+  const room = buildRoomId(documentId);
+  for (const socketId of [...(io.sockets.adapter.rooms.get(room) ?? [])]) {
+    const socket = io.sockets.sockets.get(socketId);
+    if (!socket) continue;
+    const connection = realtimeSessionRegistry.getConnection(socketId);
+    const registered = connection?.documentId === documentId &&
+      connection.userId === socket.data.actor?.userId;
+    const authz = registered
+      ? await resolveCollaborationAccess(connection.userId, documentId, client) : null;
+    if (!authz || authz.access === COLLABORATION_ACCESS.DENY) {
+      await socket.leave(room);
+      if (connection?.documentId === documentId) {
+        realtimeSessionRegistry.removeConnection(socketId);
+        removePresenceForConnection(io, connection);
+      }
+      continue;
+    }
+    recipients.push(socket);
+  }
+  for (const socket of recipients) socket.emit(event, payload);
+};
+
+const attachRealtimeTransport = (httpServer, {
+  persist = persistCollaborationState,
+  publish = publishAuthorized,
+} = {}) => {
   const io = new SocketIOServer(httpServer, {
     cors: {
       origin: true,
       credentials: true,
     },
   });
+
+  activeTransports.add(io);
+  const pending = new Set();
+  const track = (promise) => {
+    pending.add(promise);
+    promise.finally(() => pending.delete(promise)).catch(() => {});
+    return promise;
+  };
 
   io.use(async (socket, next) => {
     try {
@@ -325,7 +280,7 @@ const attachRealtimeTransport = (httpServer) => {
   io.on("connection", (socket) => {
     const actor = socket.data.actor;
 
-    socket.on(COLLABORATION_EVENTS.JOIN, async (payload) => {
+    socket.on(COLLABORATION_EVENTS.JOIN, async (payload) => track(withTransaction(async (client) => {
       const documentId = payload?.documentId;
       if (!isValidDocumentId(documentId)) {
         emitError(
@@ -336,13 +291,7 @@ const attachRealtimeTransport = (httpServer) => {
         return;
       }
 
-      let authn;
-      try {
-        authn = await canJoinCollaborationSession(actor.userId, documentId);
-      } catch {
-        emitError(socket, ERROR_CODES.FORBIDDEN, "Request denied");
-        return;
-      }
+      const authn = await canJoinCollaborationSession(actor.userId, documentId, client);
 
       if (!authn.joinAllowed) {
         emitError(
@@ -360,7 +309,9 @@ const attachRealtimeTransport = (httpServer) => {
         return;
       }
 
-      const { state, crdt, error } = await obtainAuthoritativeState(documentId);
+      await detachSocket(io, socket, documentId);
+      if (!socket.connected) return;
+      const { state, crdt, error } = await obtainAuthoritativeState(documentId, client);
       if (error) {
         emitError(
           socket,
@@ -389,6 +340,9 @@ const attachRealtimeTransport = (httpServer) => {
         documentId,
         state,
         crdt: toBase64(encodeFullState(crdt)),
+        epoch: session.epoch,
+        protocolVersion: 2,
+        reset: true,
       });
 
       // 19.8: presence is registered AFTER the join + state exposure
@@ -399,9 +353,9 @@ const attachRealtimeTransport = (httpServer) => {
         actor,
         authn,
       });
-    });
+    }).catch((error) => emitError(socket, error.code ?? ERROR_CODES.INTERNAL_SERVER_ERROR, "Operation unavailable; retry"))));
 
-    socket.on(COLLABORATION_EVENTS.UPDATE, async (payload) => {
+    socket.on(COLLABORATION_EVENTS.UPDATE, async (payload) => track(withTransaction(async (client) => {
       const connection = realtimeSessionRegistry.getConnection(socket.id);
       if (!connection) {
         emitError(socket, ERROR_CODES.FORBIDDEN, "Join a document before editing");
@@ -414,13 +368,7 @@ const attachRealtimeTransport = (httpServer) => {
         return;
       }
 
-      let authz;
-      try {
-        authz = await authorizeCollaborationEdit(actor.userId, documentId);
-      } catch {
-        emitError(socket, ERROR_CODES.FORBIDDEN, "Request denied");
-        return;
-      }
+      const authz = await authorizeCollaborationEdit(actor.userId, documentId, client);
 
       if (!authz.editAllowed) {
         emitError(
@@ -428,6 +376,13 @@ const attachRealtimeTransport = (httpServer) => {
           ERROR_CODES.FORBIDDEN,
           "You do not have permission to edit this document",
         );
+        return;
+      }
+
+      const session = realtimeSessionRegistry.getSession(documentId);
+      if (payload?.epoch !== session?.epoch || typeof payload?.updateId !== "string" ||
+          payload.updateId.length === 0 || payload.updateId.length > 128) {
+        requireResync(socket, documentId, "SESSION_EPOCH_MISMATCH", { updateId: payload?.updateId });
         return;
       }
 
@@ -447,22 +402,44 @@ const attachRealtimeTransport = (httpServer) => {
         return;
       }
 
-      const applied = applyCrdtUpdate(liveCrdt, update);
+      const staged = cloneCrdtDocument(liveCrdt);
+      const applied = applyCrdtUpdate(staged, update);
       if (!applied.ok) {
-        emitError(socket, ERROR_CODES.VALIDATION_ERROR, "Invalid CRDT update");
+        staged.destroy();
+        if (applied.reason === "MISSING_DEPENDENCIES") {
+          requireResync(socket, documentId, "MISSING_DEPENDENCIES", { updateId: payload.updateId });
+        } else emitError(socket, ERROR_CODES.VALIDATION_ERROR, "Invalid CRDT update");
         return;
       }
 
-      const snapshot = extractSnapshot(liveCrdt);
-      realtimeSessionRegistry.replaceLiveState(documentId, snapshot);
-      markDocumentDirty(documentId);
+      try {
+        const snapshot = extractSnapshot(staged);
+        const persisted = await persist(documentId, {
+          ...snapshot,
+          title: realtimeSessionRegistry.getDocumentTitle(documentId),
+        }, client, actor.userId);
+        if (!persisted.ok) throw new Error("Collaboration persistence rejected");
+        afterCommit(client, async () => {
+          applyCrdtUpdate(liveCrdt, update);
+          realtimeSessionRegistry.replaceLiveState(documentId, snapshot);
+          await publish(io, documentId, COLLABORATION_EVENTS.UPDATE_ACCEPTED, {
+            documentId,
+            update: toBase64(update),
+            state: snapshot,
+            epoch: session.epoch,
+            updateId: payload.updateId,
+            committed: true,
+          }, client);
+        }, (details) => invalidateDocumentSession(documentId, { updateId: payload.updateId, ...details }));
+      } finally {
+        staged.destroy();
+      }
 
-      io.to(buildRoomId(documentId)).emit(COLLABORATION_EVENTS.UPDATE_ACCEPTED, {
-        documentId,
-        update: toBase64(update),
-        state: snapshot,
-      });
-    });
+    }).catch((error) => requireResync(socket, payload?.documentId,
+      error.code ?? "PERSISTENCE_FAILED", {
+        updateId: payload?.updateId,
+        committed: Object.hasOwn(error, "committed") ? error.committed : false,
+      }))));
 
     // 19.8: cursor/selection updates. Ephemeral only — NEVER a CRDT
     // update, NEVER a persistence trigger. The client payload carries
@@ -470,7 +447,7 @@ const attachRealtimeTransport = (httpServer) => {
     // Authorization is re-resolved per the 19.3 contract (join never
     // grants; revoked access stops cursors too). VIEWERs may share
     // cursors (non-mutating); NO_ACCESS is denied.
-    socket.on(COLLABORATION_EVENTS.CURSOR_UPDATE, async (payload) => {
+    socket.on(COLLABORATION_EVENTS.CURSOR_UPDATE, async (payload) => track(withTransaction(async (client) => {
       const connection = realtimeSessionRegistry.getConnection(socket.id);
       if (!connection) {
         emitError(socket, ERROR_CODES.FORBIDDEN, "Join a document before sharing a cursor");
@@ -483,13 +460,7 @@ const attachRealtimeTransport = (httpServer) => {
         return;
       }
 
-      let authz;
-      try {
-        authz = await resolveCollaborationAccess(actor.userId, documentId);
-      } catch {
-        emitError(socket, ERROR_CODES.FORBIDDEN, "Request denied");
-        return;
-      }
+      const authz = await resolveCollaborationAccess(actor.userId, documentId, client);
       if (authz.access === COLLABORATION_ACCESS.DENY) {
         emitError(socket, ERROR_CODES.FORBIDDEN, "You do not have access to this document");
         return;
@@ -507,53 +478,37 @@ const attachRealtimeTransport = (httpServer) => {
 
       realtimePresenceRegistry.setCursor(documentId, connection.userId, validated.cursor);
 
-      io.to(buildRoomId(documentId)).emit(COLLABORATION_EVENTS.CURSOR_UPDATED, {
+      await publishAuthorized(io, documentId, COLLABORATION_EVENTS.CURSOR_UPDATED, {
         documentId,
         userId: connection.userId,
         identityColor: actor.identityColor,
         cursorPosition: validated.cursor.cursorPosition,
         selectionRange: validated.cursor.selectionRange,
-      });
-    });
+      }, client);
+    }).catch((error) => emitError(socket, error.code ?? ERROR_CODES.INTERNAL_SERVER_ERROR, "Operation unavailable; retry"))));
 
-    socket.on(COLLABORATION_EVENTS.LEAVE, async () => {
+    socket.on(COLLABORATION_EVENTS.LEAVE, async () => track(withTransaction(async () => {
+      const documentId = await detachSocket(io, socket);
+      socket.emit(COLLABORATION_EVENTS.LEFT, { documentId });
+    }).catch(() => socket.disconnect(true))));
+
+    socket.on("disconnect", () => track(withTransaction(async () => {
+      await detachSocket(io, socket);
+    }).catch(() => {
       const connection = realtimeSessionRegistry.getConnection(socket.id);
-      const removed = realtimeSessionRegistry.removeConnection(socket.id);
-      const docRoom = [...socket.rooms].find(
-        (roomId) => typeof roomId === "string" && roomId.startsWith("doc:"),
-      );
-      if (docRoom) {
-        socket.leave(docRoom);
-      }
-
-      socket.emit(COLLABORATION_EVENTS.LEFT, {
-        documentId: removed.documentId,
-      });
-
-      // 19.8: presence follows the connection lifecycle. When the user's
-      // FINAL connection for this document disappears, remove the user
-      // (and their cursor state) and broadcast presence:left.
+      realtimeSessionRegistry.removeConnection(socket.id);
       removePresenceForConnection(io, connection);
+      if (connection) finalizeSessionIfIdle(connection.documentId);
+    })));
 
-      if (removed.sessionClosed && removed.documentId) {
-        await finalizeSessionIfIdle(removed.documentId);
-      }
-    });
-
-    socket.on("disconnect", async () => {
-      const connection = realtimeSessionRegistry.getConnection(socket.id);
-      const removed = realtimeSessionRegistry.removeConnection(socket.id);
-      removePresenceForConnection(io, connection);
-      if (removed.sessionClosed && removed.documentId) {
-        await finalizeSessionIfIdle(removed.documentId);
-      }
-    });
   });
 
   return {
     io,
     cleanup: async () => {
-      await io.close();
+      await new Promise((resolve) => io.close(resolve));
+      while (pending.size) await Promise.allSettled([...pending]);
+      activeTransports.delete(io);
     },
   };
 };
@@ -562,6 +517,6 @@ export {
   COLLABORATION_EVENTS,
   realtimeSessionRegistry,
   attachRealtimeTransport,
-  flushDocumentPersistence,
-  markDocumentDirty,
+  invalidateDocumentSession,
+  publishAuthorized,
 };

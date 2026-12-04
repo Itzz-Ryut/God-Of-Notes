@@ -14,11 +14,14 @@ import {
   deleteExpiredOrphanedDocuments,
 } from "./documents.repository.js";
 
-import withTransaction from "../../database/transaction.js";
+import withTransaction, { afterCommit } from "../../database/transaction.js";
+import { deleteAllDocumentPermissions } from "../authorization/authorization.repository.js";
 
 import {
   countActiveWorkspaceAssociationsForDocument,
   upsertWorkspaceDocumentAssociation,
+  findWorkspaceById,
+  findWorkspaceDocumentAssociationById,
 } from "../workspaces/workspaces.repository.js";
 
 import {
@@ -29,11 +32,14 @@ import {
 } from "../authorization/authorization.service.js";
 import {
   realtimeSessionRegistry,
-  markDocumentDirty,
+  invalidateDocumentSession,
 } from "../collaboration/realtime/realtime.handler.js";
 import {
   extractSnapshot,
   reconcilePatchIntoLiveState,
+  cloneCrdtDocument,
+  applyTrustedCrdtUpdate,
+  encodeFullState,
 } from "../collaboration/collaboration.crdt.js";
 
 import { toPublicDocument, toPublicDocumentSummary } from "./mapper.js";
@@ -138,7 +144,13 @@ const listDocumentsForUser = async (user, query = {}) => {
   };
 };
 
-const createDocumentForUser = async (user, { title, content }) => {
+const createDocumentForUser = async (user, { title, content }, client) => {
+  if (!client) {
+    return withTransaction((client) =>
+      createDocumentForUser(user, { title, content }, client),
+    );
+  }
+
   if (!user || typeof user.id !== "string") {
     throw new AppError(
       401,
@@ -156,7 +168,7 @@ const createDocumentForUser = async (user, { title, content }) => {
     content,
     createdBy: user.id,
     ownerId: user.id,
-  });
+  }, client);
 
   if (!document) {
     throw new AppError(
@@ -179,7 +191,13 @@ const createDocumentForUser = async (user, { title, content }) => {
 // timestamps. Workspace associations, direct permissions, source
 // ownership/created_by/lifecycle state are NEVER copied. The request body
 // is never read — actor identity comes solely from req.user.
-const copyDocumentForUser = async (user, documentId) => {
+const copyDocumentForUser = async (user, documentId, client) => {
+  if (!client) {
+    return withTransaction((client) =>
+      copyDocumentForUser(user, documentId, client),
+    );
+  }
+
   if (!user || typeof user.id !== "string") {
     throw new AppError(
       401,
@@ -190,7 +208,7 @@ const copyDocumentForUser = async (user, documentId) => {
 
   validateDocumentId(documentId);
 
-  const allowed = await canViewDocument(user.id, documentId);
+  const allowed = await canViewDocument(user.id, documentId, client);
 
   if (!allowed) {
     throw new AppError(
@@ -200,7 +218,7 @@ const copyDocumentForUser = async (user, documentId) => {
     );
   }
 
-  const source = await findDocumentById(documentId);
+  const source = await findDocumentById(documentId, client);
 
   if (!source) {
     throw new AppError(
@@ -223,7 +241,7 @@ const copyDocumentForUser = async (user, documentId) => {
     content: source.content,
     createdBy: user.id,
     ownerId: user.id,
-  });
+  }, client);
 
   if (!copy) {
     throw new AppError(
@@ -238,7 +256,13 @@ const copyDocumentForUser = async (user, documentId) => {
   };
 };
 
-const getDocumentForUser = async (user, documentId) => {
+const getDocumentForUser = async (user, documentId, client) => {
+  if (!client) {
+    return withTransaction((client) =>
+      getDocumentForUser(user, documentId, client),
+    );
+  }
+
   if (!user || typeof user.id !== "string") {
     throw new AppError(
       401,
@@ -249,7 +273,7 @@ const getDocumentForUser = async (user, documentId) => {
 
   validateDocumentId(documentId);
 
-  const access = await resolveDocumentAccess(user.id, documentId);
+  const access = await resolveDocumentAccess(user.id, documentId, client);
 
   if (!access) {
     throw new AppError(
@@ -259,7 +283,7 @@ const getDocumentForUser = async (user, documentId) => {
     );
   }
 
-  const document = await findDocumentById(documentId);
+  const document = await findDocumentById(documentId, client);
 
   if (!document) {
     throw new AppError(
@@ -277,7 +301,13 @@ const getDocumentForUser = async (user, documentId) => {
   };
 };
 
-const updateDocumentForUser = async (user, documentId, { title, content }) => {
+const updateDocumentForUser = async (user, documentId, { title, content }, client) => {
+  if (!client) {
+    return withTransaction((client) =>
+      updateDocumentForUser(user, documentId, { title, content }, client),
+    );
+  }
+
   if (!user || typeof user.id !== "string") {
     throw new AppError(
       401,
@@ -290,7 +320,7 @@ const updateDocumentForUser = async (user, documentId, { title, content }) => {
 
   validateUpdateDocumentInput({ title, content });
 
-  const allowed = await canEditDocument(user.id, documentId);
+  const allowed = await canEditDocument(user.id, documentId, client);
 
   if (!allowed) {
     throw new AppError(
@@ -300,7 +330,7 @@ const updateDocumentForUser = async (user, documentId, { title, content }) => {
     );
   }
 
-  const document = await findDocumentById(documentId);
+  const document = await findDocumentByIdForUpdate(documentId, client);
 
   if (!document) {
     throw new AppError(
@@ -312,9 +342,10 @@ const updateDocumentForUser = async (user, documentId, { title, content }) => {
 
   const liveCrdt = realtimeSessionRegistry.getLiveCrdt(documentId);
   if (liveCrdt) {
-    realtimeSessionRegistry.setDocumentTitle(documentId, title.trim());
-    const reconciled = reconcilePatchIntoLiveState(liveCrdt, content);
+    const staged = cloneCrdtDocument(liveCrdt);
+    const reconciled = reconcilePatchIntoLiveState(staged, content);
     if (!reconciled.ok) {
+      staged.destroy();
       throw new AppError(
         400,
         ERROR_CODES.VALIDATION_ERROR,
@@ -322,23 +353,32 @@ const updateDocumentForUser = async (user, documentId, { title, content }) => {
       );
     }
 
-    const snapshot = extractSnapshot(liveCrdt);
-    realtimeSessionRegistry.replaceLiveState(documentId, snapshot);
-    markDocumentDirty(documentId);
+    const snapshot = extractSnapshot(staged);
+    let updatedDocument;
+    try {
+      updatedDocument = await updateDocument(documentId, { title: title.trim(), content: snapshot }, client);
+      if (!updatedDocument) {
+        throw new AppError(409, ERROR_CODES.CONFLICT, "Document could not be updated");
+      }
+      const update = encodeFullState(staged);
+      afterCommit(client, () => {
+        applyTrustedCrdtUpdate(liveCrdt, update);
+        realtimeSessionRegistry.setDocumentTitle(documentId, title.trim());
+        realtimeSessionRegistry.replaceLiveState(documentId, snapshot);
+      }, (details) => invalidateDocumentSession(documentId, details));
+    } finally {
+      staged.destroy();
+    }
 
     return {
-      document: toPublicDocument({
-        ...document,
-        title: title.trim(),
-        content: snapshot,
-      }),
+      document: toPublicDocument(updatedDocument),
     };
   }
 
   const updatedDocument = await updateDocument(documentId, {
     title: title.trim(),
     content,
-  });
+  }, client);
 
   if (!updatedDocument) {
     throw new AppError(
@@ -353,7 +393,13 @@ const updateDocumentForUser = async (user, documentId, { title, content }) => {
   };
 };
 
-const trashDocumentForUser = async (user, documentId) => {
+const trashDocumentForUser = async (user, documentId, client) => {
+  if (!client) {
+    return withTransaction((client) =>
+      trashDocumentForUser(user, documentId, client),
+    );
+  }
+
   if (!user || typeof user.id !== "string") {
     throw new AppError(
       401,
@@ -364,7 +410,7 @@ const trashDocumentForUser = async (user, documentId) => {
 
   validateDocumentId(documentId);
 
-  const document = await findDocumentById(documentId);
+  const document = await findDocumentByIdForUpdate(documentId, client);
 
   if (!document) {
     throw new AppError(
@@ -390,7 +436,9 @@ const trashDocumentForUser = async (user, documentId) => {
     );
   }
 
-  const updatedDocument = await updateDocumentState(documentId, "OWNER_TRASHED");
+  await deleteAllDocumentPermissions(documentId, client);
+
+  const updatedDocument = await updateDocumentState(documentId, "OWNER_TRASHED", client);
 
   if (!updatedDocument) {
     throw new AppError(
@@ -405,7 +453,13 @@ const trashDocumentForUser = async (user, documentId) => {
   };
 };
 
-const restoreDocumentForUser = async (user, documentId) => {
+const restoreDocumentForUser = async (user, documentId, client) => {
+  if (!client) {
+    return withTransaction((client) =>
+      restoreDocumentForUser(user, documentId, client),
+    );
+  }
+
   if (!user || typeof user.id !== "string") {
     throw new AppError(
       401,
@@ -416,7 +470,7 @@ const restoreDocumentForUser = async (user, documentId) => {
 
   validateDocumentId(documentId);
 
-  const document = await findDocumentById(documentId);
+  const document = await findDocumentByIdForUpdate(documentId, client);
 
   if (!document) {
     throw new AppError(
@@ -442,7 +496,7 @@ const restoreDocumentForUser = async (user, documentId) => {
     );
   }
 
-  const updatedDocument = await updateDocumentState(documentId, "ACTIVE");
+  const updatedDocument = await updateDocumentState(documentId, "ACTIVE", client);
 
   if (!updatedDocument) {
     throw new AppError(
@@ -479,20 +533,19 @@ const applyOwnerlessLifecycleWithClient = async (documentId, client) => {
   // Owner removal is idempotent. The FK action does not bump updated_at,
   // so clearDocumentOwner owns that touch. created_by is historical
   // provenance and is never modified.
-  const ownerCleared = await clearDocumentOwner(documentId, client);
+  await clearDocumentOwner(documentId, client);
+  await deleteAllDocumentPermissions(documentId, client);
 
   const activeAssociations =
     await countActiveWorkspaceAssociationsForDocument(documentId, client);
 
-  // No ACTIVE workspace association -> ORPHANED from any prior state:
-  // restore requires an owner, so OWNER_TRASHED cannot survive
-  // ownerlessness. A WORKSPACE_TRASHED association does not count.
+  // ACTIVE associations protect content even inside a TRASHED workspace.
   if (activeAssociations === 0) {
     return markDocumentOrphaned(documentId, client);
   }
 
-  // Workspace-managed: document_state and orphaned_at stay untouched.
-  return ownerCleared;
+  // LC-D03: personal removal never leaves owner trash on workspace-managed content.
+  return updateDocumentState(documentId, "ACTIVE", client);
 };
 
 // Public entrypoint: starts its own transaction.
@@ -561,6 +614,12 @@ const adoptOrphanedDocumentForUser = async (user, documentId, workspaceId) => {
       );
     }
 
+    const workspace = await findWorkspaceById(workspaceId, client);
+    const historical = await findWorkspaceDocumentAssociationById(workspaceId, documentId, client);
+    if (!workspace || workspace.workspace_state !== "ACTIVE" || workspace.owner_id !== user.id || !historical) {
+      throw new AppError(403, ERROR_CODES.FORBIDDEN, "Adoption requires an active workspace owned by you with a historical association");
+    }
+
     // 6-7. Create or reactivate the ACTIVE workspace association. A single
     // row per (workspace_id, document_id) is guaranteed by the UNIQUE index.
     const association = await upsertWorkspaceDocumentAssociation(
@@ -594,22 +653,9 @@ const adoptOrphanedDocumentForUser = async (user, documentId, workspaceId) => {
   });
 };
 
-// 17.8 Phase 5: explicit, owner-only permanent removal — the final
-// owner-removal boundary. NOT a SQL DELETE: the document always survives.
-//
-// This is the owner's explicit act of permanently abandoning an already
-// OWNER_TRASHED document:
-//   OWNER_TRASHED + >=1 ACTIVE workspace association
-//     -> owner_id = NULL, state stays OWNER_TRASHED, orphaned_at stays NULL
-//        (document remains workspace-managed)
-//   OWNER_TRASHED + 0 ACTIVE workspace associations
-//     -> owner_id = NULL, state = ORPHANED, orphaned_at = NOW()
-// Both branches run inside ONE transaction; the lifecycle decision is
-// delegated to the shared Phase 3 transaction-participant
-// (applyOwnerlessLifecycleWithClient) — no duplicated lifecycle logic.
-//
-// Authority is strictly document.owner_id === user.id. Workspace OWNER/EDITOR,
-// direct EDITOR/VIEWER, and any other permission are NOT document ownership.
+// Personal permanent removal is owner-only and requires OWNER_TRASHED.
+// The document survives as ACTIVE/ownerless when an active association exists,
+// otherwise as ORPHANED with seven-day retention (LC-D03/04).
 const permanentlyRemoveDocumentForUser = async (user, documentId) => {
   if (!user || typeof user.id !== "string") {
     throw new AppError(
@@ -682,7 +728,7 @@ const permanentlyRemoveDocumentForUser = async (user, documentId) => {
 // and exposed for tests; there is deliberately no route/controller/API for
 // cleanup.
 const cleanupExpiredOrphanedDocuments = async () => {
-  const deletedIds = await deleteExpiredOrphanedDocuments();
+  const deletedIds = await withTransaction((client) => deleteExpiredOrphanedDocuments(client));
 
   return {
     deletedCount: deletedIds.length,
