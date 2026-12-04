@@ -1,70 +1,69 @@
-import { Resend } from "resend";
 import env from "../../config/env.js";
 
-const resend = env.resendApiKey ? new Resend(env.resendApiKey) : null;
+const EMAIL_ENDPOINT = "https://api.brevo.com/v3/smtp/email";
 
-const logSafe = (stage, correlationId, extra = {}) => {
-  const { stage: _, operation: op, ...rest } = extra;
-  console.log(JSON.stringify({
-    service: "email",
-    stage,
-    correlationId,
-    timestamp: new Date().toISOString(),
-    ...(op ? { operation: op } : {}),
-    ...rest,
-  }));
-};
-
-const sendVerificationOtp = async ({ email, otp, correlationId = "none" }) => {
-  if (!resend) {
-    throw new Error("Resend API key not configured — email delivery unavailable");
+// Only fixed diagnostic fields are logged. Provider data is never logged.
+async function deliverEmail({ email, subject, textContent, operation, correlationId }) {
+  const safeCorrelationId = typeof correlationId === "string" && /^[a-zA-Z0-9._-]{1,64}$/.test(correlationId)
+    ? correlationId : "none";
+  const apiKey = env.brevoApiKey?.trim();
+  const senderEmail = env.brevoSenderEmail?.trim();
+  if (!apiKey) throw new Error("BREVO_API_KEY not configured");
+  if (!senderEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(senderEmail)) {
+    throw new Error("BREVO_SENDER_EMAIL not configured or invalid");
   }
-  logSafe("email-send-entered", correlationId, { provider: "resend", operation: "sendVerificationOtp" });
   const start = Date.now();
-  const result = await resend.emails.send({
-    from: "onboarding@resend.dev",
-    to: email,
+  let failure = "request_failed";
+  try {
+    const response = await fetch(EMAIL_ENDPOINT, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json", "api-key": apiKey },
+      body: JSON.stringify({
+        sender: { email: senderEmail, name: env.brevoSenderName?.trim() || "GoD of NOTES" },
+        to: [{ email }], subject, textContent,
+      }),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!response.ok) {
+      failure = "provider_rejected";
+      throw new Error();
+    }
+    failure = "invalid_response";
+    const data = await response.json();
+    if (typeof data?.messageId !== "string" || !data.messageId.trim()) throw new Error();
+    // Acceptance is not confirmation of inbox delivery.
+    console.log(JSON.stringify({ service: "email", provider: "brevo", operation,
+      correlationId: safeCorrelationId, timestamp: new Date().toISOString(),
+      stage: "email-provider-accepted", accepted: true, durationMs: Date.now() - start }));
+  } catch {
+    console.log(JSON.stringify({ service: "email", provider: "brevo", operation,
+      correlationId: safeCorrelationId, timestamp: new Date().toISOString(),
+      stage: "email-send-failed", accepted: false, reason: failure, durationMs: Date.now() - start }));
+    throw new Error(`Email request failed: ${failure}`);
+  }
+}
+
+async function sendVerificationOtp({ email, otp, correlationId = "none" }) {
+  await deliverEmail({ email, correlationId, operation: "sendVerificationOtp",
     subject: "GoD of NOTES — Verification Code",
-    text: `Your verification code is: ${otp}\nThis code expires in 10 minutes.`,
-  }).catch((e) => ({ error: e }));
-  const durationMs = Date.now() - start;
-  if (result && result.error) {
-    const safeCode = result.error?.statusCode || result.error?.name || "unknown";
-    logSafe("email-send-failed", correlationId, { provider: "resend", operation: "sendVerificationOtp", durationMs, providerStatusCode: safeCode, delivered: false, emailId: null });
-    throw new Error(`Resend delivery failed: provider status ${safeCode}`);
-  }
-  if (!result || !result.data) {
-    logSafe("email-send-failed", correlationId, { provider: "resend", operation: "sendVerificationOtp", durationMs, providerStatusCode: "no_data", delivered: false, emailId: null });
-    throw new Error("Resend delivery failed: no response data");
-  }
-  logSafe("email-send-completed", correlationId, { provider: "resend", operation: "sendVerificationOtp", durationMs, delivered: true, emailId: result.data?.id || null });
-};
+    textContent: `Your verification code is: ${otp}\nThis code expires in 10 minutes.` });
+}
 
-const sendPasswordResetEmail = async ({ email, resetToken, correlationId = "none" }) => {
-  if (!resend) {
-    throw new Error("Resend API key not configured — email delivery unavailable");
+async function sendPasswordResetEmail({ email, resetToken, correlationId = "none" }) {
+  let frontend;
+  try {
+    frontend = new URL(env.frontendUrl);
+    if (!["http:", "https:"].includes(frontend.protocol) || frontend.username || frontend.password ||
+        frontend.pathname !== "/" || frontend.search || frontend.hash) throw new Error();
+  } catch {
+    throw new Error("FRONTEND_URL must be an HTTP(S) origin for password-reset email");
   }
-  logSafe("email-send-entered", correlationId, { provider: "resend", operation: "sendPasswordResetEmail" });
-  const start = Date.now();
-  const baseUrl = env.frontendUrl || "";
-  const resetLink = `${baseUrl}/reset-password?token=${resetToken}`;
-  const result = await resend.emails.send({
-    from: "onboarding@resend.dev",
-    to: email,
+  const resetUrl = new URL("/reset-password", frontend);
+  resetUrl.searchParams.set("token", resetToken);
+  const resetLink = resetUrl.href;
+  await deliverEmail({ email, correlationId, operation: "sendPasswordResetEmail",
     subject: "GoD of NOTES — Password Reset",
-    text: `You requested a password reset. Use this link within 15 minutes:\n${resetLink}\nIf you did not request this, ignore this email.`,
-  }).catch((e) => ({ error: e }));
-  const durationMs = Date.now() - start;
-  if (result && result.error) {
-    const safeCode = result.error?.statusCode || result.error?.name || "unknown";
-    logSafe("email-send-failed", correlationId, { provider: "resend", operation: "sendPasswordResetEmail", durationMs, providerStatusCode: safeCode, delivered: false, emailId: null });
-    throw new Error(`Resend delivery failed: provider status ${safeCode}`);
-  }
-  if (!result || !result.data) {
-    logSafe("email-send-failed", correlationId, { provider: "resend", operation: "sendPasswordResetEmail", durationMs, providerStatusCode: "no_data", delivered: false, emailId: null });
-    throw new Error("Resend delivery failed: no response data");
-  }
-  logSafe("email-send-completed", correlationId, { provider: "resend", operation: "sendPasswordResetEmail", durationMs, delivered: true, emailId: result.data?.id || null });
-};
+    textContent: `You requested a password reset. Use this link within 15 minutes:\n${resetLink}\nIf you did not request this, ignore this email.` });
+}
 
-export { sendVerificationOtp, sendPasswordResetEmail, resend as _resendClient };
+export { sendVerificationOtp, sendPasswordResetEmail };
