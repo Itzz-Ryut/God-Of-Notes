@@ -17,7 +17,7 @@ const frontendOrigin = 'http://localhost:18765', backendOrigin = 'http://localho
 process.env.FRONTEND_URL = frontendOrigin;
 process.env.NODE_ENV = 'test';
 // No external mail or OAuth services are exercised by this local harness.
-process.env.GOOGLE_CLIENT_ID = ''; process.env.GOOGLE_CLIENT_SECRET = ''; process.env.GOOGLE_REDIRECT_URI = ''; process.env.RESEND_API_KEY = '';
+process.env.GOOGLE_CLIENT_ID = ''; process.env.GOOGLE_CLIENT_SECRET = ''; process.env.GOOGLE_REDIRECT_URI = ''; process.env.BREVO_API_KEY = ''; process.env.BREVO_SENDER_EMAIL = '';
 const { default: pool } = await import('../src/database/pool.js');
 const originalConnect = pool.connect.bind(pool);
 pool.connect = callback => {
