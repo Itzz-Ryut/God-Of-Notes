@@ -91,7 +91,7 @@ export const documentsApi = {
    * documents.service.js / documents.validation.js):
    *
    *   PATCH /api/documents/:documentId  (authenticate, cookie-based)
-   *     body: { title, content } — BOTH required:
+   *     body: { title, content } or { title, titleOnly: true } — BOTH required:
    *       - title: string; backend trims; must be 1–255 chars after trim
    *       - content: required JSON object (never null/array)
    *     200 { document: { id, title, content, createdBy, ownerId,
@@ -103,8 +103,8 @@ export const documentsApi = {
    *
    * No ownership fields are ever sent — identity comes from the session.
    */
-  updateDocument(documentId, { title, content }) {
-    return api.patch(`/documents/${documentId}`, { title, content })
+  updateDocument(documentId, { title, content, titleOnly = false }) {
+    return api.patch(`/documents/${documentId}`, titleOnly === true ? { title, titleOnly: true } : { title, content })
   },
 
   /**
@@ -114,7 +114,7 @@ export const documentsApi = {
    * documents.service.js / documents.validation.js):
    *
    *   POST /api/documents  (authenticate, cookie-based)
-   *     body: { title, content } — BOTH required:
+   *     body: { title, content } or { title, titleOnly: true } — BOTH required:
    *       - title: string; backend trims; must be 1–255 chars after trim
    *       - content: required JSON object (never null/array)
    *     createdBy / ownerId are derived server-side from the authenticated

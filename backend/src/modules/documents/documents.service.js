@@ -301,10 +301,10 @@ const getDocumentForUser = async (user, documentId, client) => {
   };
 };
 
-const updateDocumentForUser = async (user, documentId, { title, content }, client) => {
+const updateDocumentForUser = async (user, documentId, { title, content, titleOnly = false }, client) => {
   if (!client) {
     return withTransaction((client) =>
-      updateDocumentForUser(user, documentId, { title, content }, client),
+      updateDocumentForUser(user, documentId, { title, content, titleOnly }, client),
     );
   }
 
@@ -318,7 +318,7 @@ const updateDocumentForUser = async (user, documentId, { title, content }, clien
 
   validateDocumentId(documentId);
 
-  validateUpdateDocumentInput({ title, content });
+  validateUpdateDocumentInput({ title, content: titleOnly === true ? {} : content });
 
   const allowed = await canEditDocument(user.id, documentId, client);
 
@@ -338,6 +338,16 @@ const updateDocumentForUser = async (user, documentId, { title, content }, clien
       ERROR_CODES.RESOURCE_NOT_FOUND,
       "Document not found",
     );
+  }
+
+  // A title save must not replace a concurrently edited body with a browser snapshot.
+  if (titleOnly === true) {
+    const updated = await updateDocument(documentId, { title: title.trim(), content: document.content }, client);
+    if (!updated) throw new AppError(409, ERROR_CODES.CONFLICT, "Document could not be updated");
+    afterCommit(client, () => {
+      if (realtimeSessionRegistry.getSession(documentId)) realtimeSessionRegistry.setDocumentTitle(documentId, title.trim());
+    });
+    return { document: toPublicDocument(updated) };
   }
 
   const liveCrdt = realtimeSessionRegistry.getLiveCrdt(documentId);
@@ -365,6 +375,8 @@ const updateDocumentForUser = async (user, documentId, { title, content }, clien
         applyTrustedCrdtUpdate(liveCrdt, update);
         realtimeSessionRegistry.setDocumentTitle(documentId, title.trim());
         realtimeSessionRegistry.replaceLiveState(documentId, snapshot);
+        // REST body replacements invalidate bindings; clients receive a fresh epoch.
+        invalidateDocumentSession(documentId, { code: "HTTP_CONTENT_REPLACED", committed: true });
       }, (details) => invalidateDocumentSession(documentId, details));
     } finally {
       staged.destroy();

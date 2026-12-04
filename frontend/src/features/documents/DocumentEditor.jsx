@@ -3,7 +3,9 @@ import { Link } from 'react-router-dom'
 import { EditorState } from 'prosemirror-state'
 import { EditorView } from 'prosemirror-view'
 import { keymap } from 'prosemirror-keymap'
-import { history, undo, redo } from 'prosemirror-history'
+import { ySyncPlugin, ySyncPluginKey, yUndoPlugin, undo, redo } from 'y-prosemirror'
+import { useDocumentCollaboration } from '../../lib/collab/useDocumentCollaboration.js'
+import { presenceKey, presencePlugin, positionCoordinates } from '../../lib/collab/presence.js'
 import { baseKeymap } from 'prosemirror-commands'
 import { wrapIn, setBlockType, toggleMark, lift, exitCode, splitBlockAs, splitBlockKeepMarks, liftEmptyBlock, newlineInCode } from 'prosemirror-commands'
 import { wrapInList, sinkListItem, liftListItem, splitListItem } from 'prosemirror-schema-list'
@@ -12,9 +14,9 @@ import { documentsApi } from './documents.api.js'
 import { ApiError } from '../../lib/api/errors.js'
 import SharePanel from '../authorization/SharePanel.jsx'
 import { useAuth } from '../auth/auth.context.jsx'
-import DocumentLifecycleActions from './DocumentLifecycleActions.jsx'
+import DocumentLifecycleActions, { LifecycleConfirmation } from './DocumentLifecycleActions.jsx'
 import { canEditDocument, isDocumentOwner } from './documentLifecycle.js'
-import { editorSchema, normalizeStoredContent, stableStringify, toStoredContent } from './prosemirrorSchema.js'
+import { editorSchema, normalizeStoredContent, strictContent } from './prosemirrorSchema.js'
 
 const TITLE_MAX = 255
 
@@ -107,30 +109,27 @@ function runCommand(viewRef, command) {
  */
 function DocumentEditor({ document, onLifecycleCompleted, onRefresh }) {
   const { user } = useAuth()
+  const collaboration = useDocumentCollaboration(document?.id, user?.id)
+  const [recoveryAction, setRecoveryAction] = useState(null)
   const [lifecycleActive, setLifecycleActive] = useState(false)
   const baseTitle = typeof document?.title === 'string' ? document.title : ''
   const baseContent = useMemo(
-    () => normalizeStoredContent(document?.content),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [document?.id],
-  )
-  const baseFingerprint = useMemo(
-    () => stableStringify({ title: baseTitle, content: baseContent }),
+    () => { try { return strictContent(document?.content ?? {}) } catch { return normalizeStoredContent(document?.content) } },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [document?.id],
   )
   const initialDocNode = useMemo(() => editorSchema.nodeFromJSON(baseContent), [baseContent])
 
   const [title, setTitle] = useState(baseTitle)
-  const [contentJson, setContentJson] = useState(baseContent)
-  const [savedFingerprint, setSavedFingerprint] = useState(baseFingerprint)
+  const [savedTitle, setSavedTitle] = useState(baseTitle)
   const [titleError, setTitleError] = useState('')
   const [saveError, setSaveError] = useState('')
   const [isSaving, setIsSaving] = useState(false)
+  const savingRef = useRef(false)
   const [forbidden, setForbidden] = useState(false)
   const isOwner = isDocumentOwner(document, user?.id)
-  const isEditable = canEditDocument(document) && !forbidden
-  const editEnabled = isEditable && !lifecycleActive && !isSaving
+  const isEditable = canEditDocument(document) && !forbidden && collaboration.capability !== 'VIEW'
+  const editEnabled = isEditable && !lifecycleActive && !isSaving && !!collaboration.ydoc && ['saved', 'unsaved'].includes(collaboration.phase)
   const editEnabledRef = useRef(editEnabled)
   editEnabledRef.current = editEnabled
   const [shareOpen, setShareOpen] = useState(false)
@@ -138,10 +137,6 @@ function DocumentEditor({ document, onLifecycleCompleted, onRefresh }) {
   const mountRef = useRef(null)
   const viewRef = useRef(null)
   const [toolbarState, setToolbarState] = useState({ marks: {}, block: null, blockHasAttr: null })
-  const titleRef = useRef(title)
-  titleRef.current = title
-  const contentRef = useRef(contentJson)
-  contentRef.current = contentJson
 
   const deriveBlock = ($from) => {
     // Inspect from deepest block outward. Containers (list/quote/heading/code)
@@ -199,8 +194,10 @@ function DocumentEditor({ document, onLifecycleCompleted, onRefresh }) {
 
   useEffect(() => {
     if (!mountRef.current) return undefined
+    const currentSession = collaboration.session.current
     const state = EditorState.create({
       doc: initialDocNode,
+      schema: editorSchema,
       plugins: [
         buildInputRules(editorSchema),
         keymap({
@@ -213,21 +210,26 @@ function DocumentEditor({ document, onLifecycleCompleted, onRefresh }) {
           'Shift-Tab': liftListItem(editorSchema.nodes.list_item),
         }),
         keymap(baseKeymap),
-        history(),
+        ...(collaboration.ydoc ? [ySyncPlugin(collaboration.ydoc.getXmlFragment('prosemirror')), yUndoPlugin()] : []),
+        presencePlugin(user?.id),
       ],
     })
     const view = new EditorView(mountRef.current, {
       state,
       editable: () => editEnabledRef.current,
       dispatchTransaction(tr) {
-        if (tr.docChanged && !editEnabledRef.current) return
-        const next = view.state.apply(tr)
-        view.updateState(next)
-        if (tr.docChanged) {
-          setContentJson(toStoredContent(next.doc.toJSON()))
-        }
+        if (tr.docChanged && !editEnabledRef.current && !tr.getMeta(ySyncPluginKey) && !tr.getMeta('explicitDraftRecovery')) return
+        const next = this.state.apply(tr)
+        this.updateState(next)
         // Live toolbar state update on every transaction (typing, selection, undo)
         setToolbarState(deriveState(next))
+        if (tr.selectionSet && !tr.getMeta(ySyncPluginKey)) {
+          const start = positionCoordinates(next.doc, next.selection.from)
+          const end = positionCoordinates(next.doc, next.selection.to)
+          collaboration.session.current?.cursor({ cursorPosition: end, selectionRange: next.selection.empty ? null : {
+            startBlockIndex: start.blockIndex, startOffset: start.textOffset, endBlockIndex: end.blockIndex, endOffset: end.textOffset,
+          } })
+        }
       },
     })
     const init = deriveState(view.state)
@@ -235,16 +237,21 @@ function DocumentEditor({ document, onLifecycleCompleted, onRefresh }) {
     viewRef.current = view
     return () => {
       view.destroy()
+      currentSession?.releaseDocument(collaboration.ydoc)
       viewRef.current = null
     }
-  }, [initialDocNode, document?.id])
+  }, [initialDocNode, document?.id, collaboration.ydoc, collaboration.session, user?.id])
+
+  useEffect(() => {
+    const view = viewRef.current
+    if (view) view.dispatch(view.state.tr.setMeta(presenceKey, collaboration.participants))
+  }, [collaboration.participants, collaboration.ydoc])
 
   useEffect(() => {
     viewRef.current?.setProps({ editable: () => editEnabledRef.current })
   }, [editEnabled])
 
-  const fingerprint = stableStringify({ title, content: contentJson })
-  const isDirty = fingerprint !== savedFingerprint
+  const isDirty = title !== savedTitle || collaboration.pendingCount > 0 || !!collaboration.recovery
 
   useEffect(() => {
     if (!isDirty) return undefined
@@ -276,7 +283,7 @@ function DocumentEditor({ document, onLifecycleCompleted, onRefresh }) {
   }
 
   const handleSave = async () => {
-    if (isSaving || lifecycleActive || !isEditable) return
+    if (savingRef.current || isSaving || lifecycleActive || !isEditable) return
     setSaveError('')
     const trimmed = title.trim()
     if (trimmed.length === 0) {
@@ -287,17 +294,18 @@ function DocumentEditor({ document, onLifecycleCompleted, onRefresh }) {
       setTitleError('Title must be 255 characters or fewer.')
       return
     }
-    const payload = { title, content: contentRef.current }
+    const payload = { title, titleOnly: true }
+    savingRef.current = true
     setIsSaving(true)
     try {
       const res = await documentsApi.updateDocument(document.id, payload)
       const saved = res?.document ?? null
       const sTitle = typeof saved?.title === 'string' ? saved.title : payload.title
-      const sContent = saved?.content && typeof saved.content === 'object' && !Array.isArray(saved.content) ? saved.content : payload.content
-      setSavedFingerprint(stableStringify({ title: sTitle, content: sContent }))
+      setSavedTitle(sTitle)
     } catch (err) {
       setSaveError(describeFailure(err))
     } finally {
+      savingRef.current = false
       setIsSaving(false)
     }
   }
@@ -358,7 +366,7 @@ function DocumentEditor({ document, onLifecycleCompleted, onRefresh }) {
           type="text"
           value={title}
           maxLength={TITLE_MAX + 20}
-          readOnly={!editEnabled}
+          readOnly={!isEditable || lifecycleActive || isSaving}
           onChange={(e) => {
             setTitle(e.target.value)
             setTitleError('')
@@ -374,7 +382,7 @@ function DocumentEditor({ document, onLifecycleCompleted, onRefresh }) {
       ) : null}
       <div className="document-savebar" role="status" aria-live="polite">
         <span className={isDirty ? 'document-dirty' : 'document-clean'}>
-          {isSaving ? 'Saving…' : isDirty ? 'Unsaved changes' : 'Saved'}
+          {isSaving ? 'Saving…' : isDirty ? 'Unsaved changes' : collaboration.phase === 'saved' ? 'Saved' : collaboration.phase.replaceAll('-', ' ')}
         </span>
         <div className="document-savebar-actions">
           {isOwner && document.documentState === 'ACTIVE' && !lifecycleActive && (
@@ -388,12 +396,50 @@ function DocumentEditor({ document, onLifecycleCompleted, onRefresh }) {
             </button>
           )}
           {isEditable && (
-            <button type="button" className="btn btn-primary" onClick={handleSave} disabled={isSaving || lifecycleActive || !isDirty}>
+            <button type="button" className="btn btn-primary" onClick={handleSave} disabled={isSaving || lifecycleActive || title === savedTitle}>
               {isSaving ? 'Saving…' : 'Save'}
             </button>
           )}
         </div>
       </div>
+      <div className="document-save-hint" role="status" aria-live="polite">
+        <p>Content saves automatically after persistence confirmation. Save updates the title.</p>
+        {collaboration.message && <p>{collaboration.message}</p>}
+        {collaboration.participants.length > 0 && <p>Present: {collaboration.participants.map(p => p.username).join(', ')}</p>}
+        {collaboration.outcome === 'retryable' && <button className="btn btn-secondary" type="button" onClick={() => collaboration.session.current?.retry()}>Retry unsaved update</button>}
+        {['recovery-required', 'reconnecting'].includes(collaboration.phase) && <button className="btn btn-secondary" type="button" onClick={() => collaboration.session.current?.reconnect()}>Reconnect and recheck access</button>}
+        {collaboration.recovery && <>
+          <p>A recoverable draft is retained separately from the server document. Uncertain edits may already be committed. Compare before restoring.</p>
+          <details><summary>View retained draft JSON</summary><pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{JSON.stringify(collaboration.recovery.content, null, 2)}</pre></details>
+          <a className="btn btn-secondary" download={`document-${document.id}-recovery.json`} href={`data:application/json;charset=utf-8,${encodeURIComponent(JSON.stringify(collaboration.recovery.content))}`}>Export recoverable draft</a>
+          <button className="btn btn-secondary" type="button" disabled={!isEditable || !collaboration.ydoc || collaboration.pendingCount > 0 || collaboration.phase !== 'recovery-required'} onClick={() => setRecoveryAction('restore')}>Restore draft as a new edit</button>
+          <button className="btn btn-secondary" type="button" disabled={collaboration.pendingCount > 0} onClick={() => setRecoveryAction('discard')}>Discard retained draft</button>
+        </>}
+      </div>
+      {recoveryAction && <LifecycleConfirmation title={title} pending={false}
+        copy={{ label: recoveryAction === 'restore' ? 'Replace server content with retained draft' : 'Discard retained draft', description: recoveryAction === 'restore' ? 'This submits the retained content as a new edit, replacing the displayed document. Some uncertain changes may already be saved. Compare and export both versions first.' : 'This permanently removes the retained draft from this browser tab. Export it first if you need a copy.' }}
+        onCancel={() => setRecoveryAction(null)} onConfirm={() => {
+          const current = collaboration.session.current
+          const draft = current?.state.recovery
+          if (!current || current.pending.length || !draft) return
+          if (recoveryAction === 'restore' && (!isEditable || current.state.capability !== 'EDIT' || !current.socket.connected)) return
+          let node
+          if (recoveryAction === 'restore') {
+            try { node = editorSchema.nodeFromJSON(strictContent(draft.content)) }
+            catch {
+              setSaveError('The retained draft cannot be safely restored with this editor. Export it; the draft remains retained.')
+              setRecoveryAction(null)
+              return
+            }
+            if (!viewRef.current) return
+          }
+          current.discardRecovery()
+          if (recoveryAction === 'restore' && viewRef.current) {
+            const view = viewRef.current
+            view.dispatch(view.state.tr.replaceWith(0, view.state.doc.content.size, node.content).setMeta('explicitDraftRecovery', true))
+          }
+          setRecoveryAction(null)
+        }} />}
       {saveError ? (
         <p className="document-save-error" role="alert">
           {saveError}

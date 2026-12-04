@@ -1,7 +1,7 @@
 import withTransaction, { afterCommit } from "../../../database/transaction.js";
 import { Server as SocketIOServer } from "socket.io";
 
-import { verifyRealtimeToken } from "./realtime.auth.js";
+import { verifyRealtimeToken, realtimeToken, isAllowedRealtimeOrigin } from "./realtime.auth.js";
 import { realtimeSessionRegistry, buildRoomId } from "./realtime.session.js";
 import {
   realtimePresenceRegistry,
@@ -234,6 +234,7 @@ const publishAuthorized = async (io, documentId, event, payload, client) => {
       ? await resolveCollaborationAccess(connection.userId, documentId, client) : null;
     if (!authz || authz.access === COLLABORATION_ACCESS.DENY) {
       await socket.leave(room);
+      emitError(socket, ERROR_CODES.FORBIDDEN, "Document access was revoked. Recover any unsaved edits.");
       if (connection?.documentId === documentId) {
         realtimeSessionRegistry.removeConnection(socketId);
         removePresenceForConnection(io, connection);
@@ -250,8 +251,9 @@ const attachRealtimeTransport = (httpServer, {
   publish = publishAuthorized,
 } = {}) => {
   const io = new SocketIOServer(httpServer, {
+    allowRequest: (request, done) => done(null, isAllowedRealtimeOrigin(request.headers.origin)),
     cors: {
-      origin: true,
+      origin: (origin, done) => done(null, isAllowedRealtimeOrigin(origin)),
       credentials: true,
     },
   });
@@ -266,7 +268,7 @@ const attachRealtimeTransport = (httpServer, {
 
   io.use(async (socket, next) => {
     try {
-      const verified = await verifyRealtimeToken(socket.handshake?.auth?.token);
+      const verified = await verifyRealtimeToken(realtimeToken(socket.handshake));
       if (!verified.ok) {
         return next(new Error(verified.code));
       }
@@ -413,7 +415,12 @@ const attachRealtimeTransport = (httpServer, {
       }
 
       try {
-        const snapshot = extractSnapshot(staged);
+        let snapshot;
+        try { snapshot = extractSnapshot(staged); }
+        catch {
+          requireResync(socket, documentId, "INVALID_CONTENT", { updateId: payload.updateId });
+          return;
+        }
         const persisted = await persist(documentId, {
           ...snapshot,
           title: realtimeSessionRegistry.getDocumentTitle(documentId),

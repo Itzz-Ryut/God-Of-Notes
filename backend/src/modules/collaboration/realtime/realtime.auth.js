@@ -1,4 +1,5 @@
 import jwt from "jsonwebtoken";
+import cookieParser from "cookie-parser";
 
 import env from "../../../config/env.js";
 import ERROR_CODES from "../../../errors/errorCodes.js";
@@ -73,4 +74,20 @@ const verifyRealtimeToken = async (token) => {
   };
 };
 
-export { verifyRealtimeToken, tokenStatus };
+// Missing Origin remains available only for explicit non-browser token clients.
+const isAllowedRealtimeOrigin = (origin, frontendUrl = env.frontendUrl) => {
+  if (!origin) return true;
+  try { return origin === new URL(frontendUrl).origin; } catch { return false; }
+};
+const realtimeToken = (handshake) => {
+  const origin = handshake?.headers?.origin;
+  if (!isAllowedRealtimeOrigin(origin)) throw new Error('ORIGIN_NOT_ALLOWED');
+  const request = { headers: handshake?.headers ?? {} };
+  cookieParser()(request, {}, () => {});
+  if (request.cookies?.access_token) {
+    if (!origin) throw new Error('COOKIE_ORIGIN_REQUIRED');
+    return request.cookies.access_token;
+  }
+  return handshake?.auth?.token;
+};
+export { verifyRealtimeToken, tokenStatus, realtimeToken, isAllowedRealtimeOrigin };

@@ -13,6 +13,9 @@ import { assertLifecycleTestTarget, verifyLifecycleTestIdentity, assertNoPreexis
 // Fail before importing the application pool or connecting anywhere unexpected.
 assertLifecycleTestTarget(process.env.DATABASE_URL);
 
+const testOrigin = new URL(process.env.FRONTEND_URL || 'http://localhost:5173').origin;
+process.env.FRONTEND_URL = testOrigin;
+const { strictContent } = await import('../../shared/prosemirrorSchema.js');
 const { default: pool } = await import("../../database/pool.js");
 const { default: transaction, afterCommit } = await import("../../database/transaction.js");
 const docs = await import("./documents.service.js");
@@ -315,13 +318,13 @@ test("Realtime owner trash preserves workspace editing, ejects revoked recipient
   const seed = await join(editorSocket, id); await join(revokedSocket, id); await join(ownerSocket, id);
   await docs.trashDocumentForUser(owner, id);
   const clientDoc = new Y.Doc(); Y.applyUpdate(clientDoc, Buffer.from(seed.crdt, "base64"));
-  clientDoc.getArray("blocks").get(0).get("text").insert(0, "workspace ");
+  clientDoc.getXmlFragment("prosemirror").get(0).get(0).insert(0, "workspace ");
   const update = Buffer.from(Y.encodeStateAsUpdate(clientDoc)).toString("base64");
   const revokedContent = [];
   revokedSocket.on("document:update:accepted", (message) => revokedContent.push(message));
   const accepted = event(editorSocket, "document:update:accepted");
   editorSocket.emit("document:update", { documentId: id, update, epoch: seed.epoch, updateId: randomUUID() }); await accepted;
-  assert.equal((await row(id)).content.blocks[0].text, "workspace original");
+  assert.equal((await row(id)).content.content[0].content[0].text, "workspace original");
   assert.equal(realtime.realtimeSessionRegistry.getConnection(revokedSocket.id), null);
   const denied = event(ownerSocket, "collaboration:error");
   ownerSocket.emit("document:update", { documentId: id, update }); assert.equal((await denied).code, "FORBIDDEN");
@@ -402,7 +405,7 @@ test("Failed live HTTP persistence leaves in-memory content and title unchanged"
       ? Promise.reject(new Error("injected write failure")) : client.query(sql, args) };
     await assert.rejects(docs.updateDocumentForUser(owner, id, { title: "Failed", content: content("failed") }, failingClient), /injected write failure/);
   });
-  assert.deepEqual(realtime.realtimeSessionRegistry.getLiveState(id), content());
+  assert.deepEqual(realtime.realtimeSessionRegistry.getLiveState(id), strictContent(content()));
   assert.equal(realtime.realtimeSessionRegistry.getDocumentTitle(id), "Lifecycle fixture");
   assert.deepEqual((await row(id)).content, content());
 });
@@ -411,14 +414,17 @@ test("Live edits publish only after commit and rollback discards pending publica
   const id = await document(), participant = await socket(owner); await join(participant, id);
   await assert.rejects(transaction(async (client) => {
     await docs.updateDocumentForUser(owner, id, { title: "Rolled back", content: content("rollback") }, client);
-    assert.deepEqual(realtime.realtimeSessionRegistry.getLiveState(id), content());
+    assert.deepEqual(realtime.realtimeSessionRegistry.getLiveState(id), strictContent(content()));
     throw new Error("injected transaction rollback");
   }), /injected transaction rollback/);
-  assert.deepEqual(realtime.realtimeSessionRegistry.getLiveState(id), content());
+  assert.deepEqual(realtime.realtimeSessionRegistry.getLiveState(id), strictContent(content()));
   assert.deepEqual((await row(id)).content, content());
+  const resetRequired = event(participant, 'document:resync-required');
   await docs.updateDocumentForUser(owner, id, { title: "Committed", content: content("committed") });
-  assert.deepEqual(realtime.realtimeSessionRegistry.getLiveState(id), content("committed"));
-  assert.deepEqual((await row(id)).content, content("committed"));
+  assert.equal((await resetRequired).code, 'HTTP_CONTENT_REPLACED');
+  assert.equal(realtime.realtimeSessionRegistry.getLiveState(id), null);
+  assert.deepEqual((await row(id)).content, strictContent(content("committed")));
+  assert.deepEqual((await join(participant, id)).state, strictContent(content('committed')));
 });
 
 const deferred = () => {
@@ -486,7 +492,7 @@ test("One socket switches documents, clears every room, and unregistered recipie
   await auth.revokeDocumentPermission(owner.id, second, viewer.id);
   const received = []; reader.on("document:update:accepted", (message) => received.push(message));
   const publisher = await socket(editor), seed = await join(publisher, second), y = clientDocument(seed);
-  y.getArray("blocks").get(0).get("text").insert(0, "authorized ");
+  y.getXmlFragment("prosemirror").get(0).get(0).insert(0, "authorized ");
   await sendUpdate(publisher, second, seed, Y.encodeStateAsUpdate(y));
   const denied = event(reader, "collaboration:error"); reader.emit("document:join", { documentId: second }); await denied;
   assert.deepEqual(received, []); assert.equal(serverSocket.rooms.has(`doc:${second}`), false);
@@ -500,7 +506,7 @@ test("Workspace membership removal blocks existing sockets from receiving conten
   const received = []; reader.on("document:update:accepted", (message) => received.push(message));
   await workspaces.removeWorkspaceMemberForUser(editor, ws, viewer.id);
   const publisher = await socket(editor), seed = await join(publisher, id), y = clientDocument(seed);
-  y.getArray("blocks").get(0).get("text").insert(0, "member removed ");
+  y.getXmlFragment("prosemirror").get(0).get(0).insert(0, "member removed ");
   await sendUpdate(publisher, id, seed, Y.encodeStateAsUpdate(y));
   const denied = event(reader, "collaboration:error"); reader.emit("document:join", { documentId: id }); await denied;
   assert.deepEqual(received, []); assert.equal(realtime.realtimeSessionRegistry.getConnection(reader.id), null);
@@ -512,14 +518,14 @@ test("Post-commit publication failure reports committed state and reconnects to 
   const errors = [], accepted = [];
   publisher.on("collaboration:error", (message) => errors.push(message));
   publisher.on("document:update:accepted", (message) => accepted.push(message));
-  y.getArray("blocks").get(0).get("text").insert(0, "durable ");
+  y.getXmlFragment("prosemirror").get(0).get(0).insert(0, "durable ");
   failNextPublish = true;
   const response = await sendUpdate(publisher, id, seed, Y.encodeStateAsUpdate(y), "document:resync-required");
   assert.equal(response.code, "PUBLICATION_FAILED"); assert.equal(response.committed, true);
-  assert.equal((await row(id)).content.blocks[0].text, "durable original");
+  assert.equal((await row(id)).content.content[0].content[0].text, "durable original");
   const reset = await join(publisher, id);
   assert.equal(reset.reset, true); assert.notEqual(reset.epoch, seed.epoch);
-  assert.equal(reset.state.blocks[0].text, "durable original");
+  assert.equal(reset.state.content[0].content[0].text, "durable original");
   assert.deepEqual(errors, []); assert.deepEqual(accepted, []);
   y.destroy();
 });
@@ -528,9 +534,9 @@ test("Failed Yjs persistence rejects dependent updates until the predecessor is 
   const id = await document(), publisher = await socket(editor), seed = await join(publisher, id), y = clientDocument(seed);
   const accepted = []; publisher.on("document:update:accepted", (message) => accepted.push(message));
   let vector = Y.encodeStateVector(y);
-  y.getArray("blocks").get(0).get("text").insert(0, "one ");
+  y.getXmlFragment("prosemirror").get(0).get(0).insert(0, "one ");
   const first = Y.encodeStateAsUpdate(y, vector); vector = Y.encodeStateVector(y);
-  y.getArray("blocks").get(0).get("text").insert(0, "two ");
+  y.getXmlFragment("prosemirror").get(0).get(0).insert(0, "two ");
   const second = Y.encodeStateAsUpdate(y, vector);
   failNextPersist = true;
   const failed = await sendUpdate(publisher, id, seed, first, "document:resync-required");
@@ -538,29 +544,29 @@ test("Failed Yjs persistence rejects dependent updates until the predecessor is 
   const dependent = await sendUpdate(publisher, id, seed, second, "document:resync-required");
   assert.equal(dependent.committed, false); assert.equal(dependent.code, "MISSING_DEPENDENCIES");
   assert.deepEqual(accepted, []); assert.deepEqual((await row(id)).content, content());
-  assert.deepEqual(realtime.realtimeSessionRegistry.getLiveState(id), content());
+  assert.deepEqual(realtime.realtimeSessionRegistry.getLiveState(id), strictContent(content()));
   assert.equal((await sendUpdate(publisher, id, seed, first)).committed, true);
-  assert.equal((await row(id)).content.blocks[0].text, "one original");
+  assert.equal((await row(id)).content.content[0].content[0].text, "one original");
   await sendUpdate(publisher, id, seed, second);
-  assert.equal((await row(id)).content.blocks[0].text, "two one original");
+  assert.equal((await row(id)).content.content[0].content[0].text, "two one original");
   assert.equal(accepted.length, 2); y.destroy();
 });
 
 test("Reconnect supplies a reset epoch and rejects stale-session Yjs replay", async () => {
   const id = await document(), publisher = await socket(editor), old = await join(publisher, id), y = clientDocument(old);
-  y.getArray("blocks").get(0).get("text").insert(0, "saved ");
+  y.getXmlFragment("prosemirror").get(0).get(0).insert(0, "saved ");
   await sendUpdate(publisher, id, old, Y.encodeStateAsUpdate(y));
   const left = event(publisher, "document:left"); publisher.emit("document:leave"); await left;
   const reset = await join(publisher, id);
   assert.equal(reset.protocolVersion, 2); assert.equal(reset.reset, true); assert.notEqual(reset.epoch, old.epoch);
-  assert.equal(reset.state.blocks[0].text, "saved original");
+  assert.equal(reset.state.content[0].content[0].text, "saved original");
   const before = (await row(id)).updated_at;
   const rejected = await sendUpdate(publisher, id, old, Y.encodeStateAsUpdate(y), "document:resync-required");
   assert.equal(rejected.code, "SESSION_EPOCH_MISMATCH"); assert.equal(rejected.committed, false);
   assert.deepEqual((await row(id)).updated_at, before);
-  const fresh = clientDocument(reset); fresh.getArray("blocks").get(0).get("text").insert(0, "fresh ");
+  const fresh = clientDocument(reset); fresh.getXmlFragment("prosemirror").get(0).get(0).insert(0, "fresh ");
   await sendUpdate(publisher, id, reset, Y.encodeStateAsUpdate(fresh));
-  assert.equal((await row(id)).content.blocks[0].text, "fresh saved original");
+  assert.equal((await row(id)).content.content[0].content[0].text, "fresh saved original");
   y.destroy(); fresh.destroy();
 });
 
@@ -664,4 +670,111 @@ test("Database safety rejects target/identity mismatches and every pre-existing 
     assert.equal(sql.includes("orphaned_at"), false); // future expiry must also block suite startup
     return { rows: [{ id: randomUUID() }] };
   } }), /pre-existing orphan records/);
+});
+
+
+test('Realtime cookie authentication requires the configured browser Origin; explicit tokens remain supported', async () => {
+  const id = await document();
+  const token = jwt.sign({}, process.env.JWT_SECRET, { subject: owner.id, expiresIn: '5m' });
+  const cookieSocket = connectSocket(endpoint, { transports: ['websocket'], extraHeaders: { Origin: testOrigin, Cookie: `access_token=${token}` }, reconnection: false });
+  sockets.push(cookieSocket);
+  await event(cookieSocket, 'connect');
+  assert.equal((await join(cookieSocket, id)).protocolVersion, 2);
+  for (const headers of [{ Cookie: `access_token=${token}` }, { Origin: 'https://hostile.invalid', Cookie: `access_token=${token}` }, { Origin: 'https://hostile.invalid' }]) {
+    const denied = connectSocket(endpoint, { transports: ['websocket'], extraHeaders: headers, auth: { token }, reconnection: false });
+    sockets.push(denied);
+    await event(denied, 'connect_error');
+    assert.equal(denied.connected, false);
+  }
+  const fallback = await socket(owner);
+  assert.equal((await join(fallback, id)).protocolVersion, 2);
+});
+
+test('Rich document reconstruction and persistence retain nested marks, attributes and images', async () => {
+  const id = await document();
+  const rich = { type: 'doc', content: [{ type: 'orderedList', attrs: { order: 4 }, content: [{ type: 'listItem', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'formatted', marks: [{ type: 'bold' }, { type: 'underline' }] }, { type: 'hardBreak' }, { type: 'image', attrs: { src: '/image.png', alt: 'retained', title: 'Image' } }] }] }] }] };
+  await docs.updateDocumentForUser(owner, id, { title: 'Rich', content: rich });
+  const publisher = await socket(owner), seed = await join(publisher, id), y = clientDocument(seed);
+  assert.deepEqual(seed.state, strictContent(rich));
+  const text = y.getXmlFragment('prosemirror').get(0).get(0).get(0).get(0);
+  text.insert(0, 'new ');
+  await sendUpdate(publisher, id, seed, Y.encodeStateAsUpdate(y));
+  const persisted = (await row(id)).content;
+  assert.equal(persisted.content[0].attrs.order, 4);
+  assert.deepEqual(persisted.content[0].content[0].content[0].content.at(-1).attrs, { src: '/image.png', alt: 'retained', title: 'Image' });
+  const formatted = persisted.content[0].content[0].content[0].content.find(node => node.text === 'formatted');
+  assert.deepEqual(formatted.marks, [{ type: 'strong' }, { type: 'underline' }]);
+  y.destroy();
+});
+
+test('Unsupported stored content fails closed without a database rewrite', async () => {
+  const id = await document(), unknown = { type: 'doc', content: [{ type: 'foreign', secret: 'keep' }] };
+  await docs.updateDocumentForUser(owner, id, { title: 'Unknown', content: unknown });
+  const client = await socket(owner), denied = event(client, 'collaboration:error');
+  client.emit('document:join', { documentId: id });
+  assert.equal((await denied).code, 'INTERNAL_SERVER_ERROR');
+  assert.deepEqual((await row(id)).content, unknown);
+});
+
+test('Title-only saves preserve concurrently committed collaboration content and epoch', async () => {
+  const id = await document(), client = await socket(owner), seed = await join(client, id), y = clientDocument(seed);
+  y.getXmlFragment('prosemirror').get(0).get(0).insert(0, 'concurrent ');
+  await sendUpdate(client, id, seed, Y.encodeStateAsUpdate(y));
+  await docs.updateDocumentForUser(owner, id, { title: 'Renamed', titleOnly: true, content: content('stale browser body') });
+  assert.equal((await row(id)).title, 'Renamed');
+  assert.equal((await row(id)).content.content[0].content[0].text, 'concurrent original');
+  assert.equal(realtime.realtimeSessionRegistry.getSession(id).epoch, seed.epoch);
+  y.destroy();
+});
+
+
+test('Frontend V2 adapter integrates real cookie sockets, failed persistence retry and committed publication recovery', async () => {
+  const { CollaborationSession } = await import('../../../../frontend/src/lib/collab/session.js');
+  const id = await document(), token = jwt.sign({}, process.env.JWT_SECRET, { subject: owner.id, expiresIn: '5m' });
+  const client = connectSocket(endpoint, { transports: ['websocket'], extraHeaders: { Origin: testOrigin, Cookie: `access_token=${token}` }, reconnection: false, autoConnect: false });
+  sockets.push(client);
+  const session = new CollaborationSession({ socket: client, documentId: id, userId: owner.id, onChange: () => {} });
+  try {
+    const synchronized = event(client, 'document:synced'); session.start(); await synchronized;
+    let accepted = event(client, 'document:update:accepted');
+    session.state.ydoc.getXmlFragment('prosemirror').get(0).get(0).insert(0, 'browser ');
+    await accepted;
+    assert.equal(session.state.phase, 'saved'); assert.equal(session.pending.length, 0);
+    assert.equal((await row(id)).content.content[0].content[0].text, 'browser original');
+    failNextPersist = true;
+    const rejected = event(client, 'document:resync-required');
+    session.state.ydoc.getXmlFragment('prosemirror').get(0).get(0).insert(0, 'retried ');
+    assert.equal((await rejected).committed, false);
+    assert.equal(session.state.outcome, 'retryable'); assert.equal(session.pending.length, 1);
+    accepted = event(client, 'document:update:accepted'); session.retry(); await accepted;
+    assert.equal(session.state.phase, 'saved');
+    failNextPublish = true;
+    const publication = event(client, 'document:resync-required'), reset = event(client, 'document:synced'), epoch = session.state.epoch;
+    session.state.ydoc.getXmlFragment('prosemirror').get(0).get(0).insert(0, 'durable ');
+    assert.equal((await publication).committed, true); await reset;
+    assert.notEqual(session.state.epoch, epoch); assert.equal(session.state.phase, 'saved'); assert.equal(session.pending.length, 0);
+    assert.equal((await row(id)).content.content[0].content[0].text, 'durable retried browser original');
+  } finally { session.stop(); }
+});
+
+test('Invalid collaborative content is rejected without persistence or a success acknowledgement', async () => {
+  const id = await document(), client = await socket(owner), seed = await join(client, id), y = clientDocument(seed);
+  // An unsupported shared root is rejected even when its binary update is valid.
+  y.getMap('foreign').set('value', 'must not persist');
+  const before = await row(id), rejected = await sendUpdate(client, id, seed, Y.encodeStateAsUpdate(y), 'document:resync-required');
+  assert.equal(rejected.code, 'INVALID_CONTENT'); assert.equal(rejected.committed, false);
+  assert.deepEqual((await row(id)).content, before.content); assert.deepEqual((await row(id)).updated_at, before.updated_at);
+  y.destroy();
+});
+
+
+test('Title-only HTTP saves do not allocate an idle realtime session or replace body content', async () => {
+  const id = await document(), before = await row(id);
+  const response = await fetch(`${endpoint}/api/documents/${id}`, { method: 'PATCH', headers: {
+    'Content-Type': 'application/json', Authorization: `Bearer ${jwt.sign({}, process.env.JWT_SECRET, { subject: owner.id, expiresIn: '5m' })}`,
+  }, body: JSON.stringify({ title: 'Title only', titleOnly: true }) });
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).document.title, 'Title only');
+  assert.deepEqual((await row(id)).content, before.content);
+  assert.equal(realtime.realtimeSessionRegistry.getSession(id), null);
 });
