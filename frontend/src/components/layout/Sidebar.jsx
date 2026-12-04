@@ -3,8 +3,7 @@ import { NavLink } from 'react-router-dom'
 /**
  * Dependency-free outline icons (F3.3).
  *
- * No icon library exists in the project and none is warranted for two
- * navigation icons. Visually quiet 16px outline glyphs, secondary to the
+ * Visually quiet 16px outline glyphs, secondary to the
  * text labels; hidden from assistive tech because the link text carries
  * the meaning.
  */
@@ -29,12 +28,20 @@ function WorkspacesIcon() {
   )
 }
 
+function TrashIcon() {
+  return (
+    <svg className="app-sidebar-icon" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" focusable="false">
+      <path d="M2.5 4h11M6 4V2h4v2M4 4l.6 10h6.8L12 4M6.5 6.5v5M9.5 6.5v5" />
+    </svg>
+  )
+}
+
 /**
  * Sidebar navigation (F3.3 — sidebar navigation; F3.8 — responsive).
  *
  * Lightweight per the UI direction: spacing and hierarchy over boxed
  * sections. Links only to routes that exist today; section entries that have
- * no route yet (Trash, User) arrive with their features, not here as dead
+ * no route yet (User) arrive with their features, not here as dead
  * placeholders.
  *
  * Active state: NavLink matches prefix-style by default (no `end` prop), so
@@ -51,6 +58,7 @@ function WorkspacesIcon() {
 const NAV_ITEMS = [
   { to: '/documents', label: 'Documents', Icon: DocumentIcon },
   { to: '/workspaces', label: 'Workspaces', Icon: WorkspacesIcon },
+  { to: '/trash', label: 'Trash', Icon: TrashIcon },
 ]
 
 export function Sidebar({ open = false, onNavigate }) {

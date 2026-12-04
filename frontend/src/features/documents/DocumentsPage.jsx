@@ -87,7 +87,7 @@ function parseListParams(searchParams) {
 }
 
 
-function DocumentListItems({ documents, userId, disabled, onCompleted, onRefresh }) {
+export function DocumentListItems({ documents, userId, disabled, onCompleted, onRefresh }) {
   return (
     <ul className="document-list">
       {documents.map((document) => {

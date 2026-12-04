@@ -8,6 +8,7 @@ import DocumentsPage from '../features/documents/DocumentsPage.jsx'
 import DocumentPage from '../features/documents/DocumentPage.jsx'
 import WorkspacesPage from '../features/workspaces/WorkspacesPage.jsx'
 import WorkspacePage from '../features/workspaces/WorkspacePage.jsx'
+import TrashPage from '../features/trash/TrashPage.jsx'
 import NotFoundPage from './NotFoundPage.jsx'
 import { AppShell } from '../components/layout/AppShell.jsx'
 import { RequireAuth } from '../features/auth/RequireAuth.jsx'
@@ -23,6 +24,7 @@ import { GuestOnly } from '../features/auth/GuestOnly.jsx'
  *   /documents/:documentId     Document placeholder (F5)
  *   /workspaces                Workspaces placeholder (F7)
  *   /workspaces/:workspaceId   Workspace placeholder (F7)
+ *   /trash                     Personal document and workspace trash
  *   /login /register /verify-email /forgot-password /reset-password   auth UI
  *   *                          404
  *
@@ -46,6 +48,7 @@ export const router = createBrowserRouter([
       { path: 'documents/:documentId', element: <DocumentPage /> },
       { path: 'workspaces', element: <WorkspacesPage /> },
       { path: 'workspaces/:workspaceId', element: <WorkspacePage /> },
+      { path: 'trash', element: <TrashPage /> },
     ],
   },
   {
