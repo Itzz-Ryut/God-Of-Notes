@@ -46,8 +46,27 @@ The password suite verifies database identity on every checkout and removes only
 
 When rerunning earlier UI cases, `E2E_TITLE_ARTIFACT_ROOT` and `E2E_EDITOR_SCREENSHOTS` can point to temporary output directories to keep the approved editor screenshots unchanged. The password-length rules themselves are unchanged; the missing `INVALID_PASSWORD` constant was added so backend validation returns the error code already understood by the frontend.
 
-**Test boundaries:** These tests intercept the outbound Brevo HTTP request and mock Google identity verification. Local OAuth state/callback handling, HttpOnly cookies, reset tokens, bcrypt and database operations are real. They do not send mail or contact Google/Brevo. Provider acceptance is not inbox delivery. Real Brevo sender configuration, provider delivery, inbox/spam placement and real Google consent/identity verification remain separate, unverified operational checks. The `test:dev-tools` seed integration case requires unused reserved addresses; when accounts already exist, run its transport/redaction checks with `node --test --test-name-pattern="transport|production defaults" tests/dev-tools.test.mjs` from `backend` and leave those accounts intact.
+**Test boundaries:** These tests intercept the outbound Brevo HTTP request and mock Google identity verification. Local OAuth state/callback handling, HttpOnly cookies, reset tokens, bcrypt and database operations are real. They do not send mail or contact Google/Brevo. Provider acceptance is not inbox delivery. Real Brevo sender configuration, provider delivery, inbox/spam placement and real Google consent/identity verification remain separate, unverified operational checks. The complete `test:dev-tools` suite now uses fresh namespaced accounts and removes only its tracked fixtures. Run all 12 tests even when reserved fixture accounts already exist; never delete existing accounts to satisfy a test.
 
 **Preserved security limitations:** Password resets do not revoke existing JWTs, cookies or connected sessions; those retain their existing expiry/logout/deletion behavior (JWT default 15 minutes, configurable). This phase adds no session table or token-version mechanism. Existing password rules remain 8–72 JavaScript characters with bcrypt's byte-limit behavior unchanged. Generic request bodies/statuses cover nonexistent/unverified accounts and mail failures; response timing is not made constant. Reset URLs remain bearer links in email and browser history, so hosting/proxy access logs must redact token query parameters; application logs and development console output never print reset tokens or passwords. A successful intercepted test is not evidence of real inbox delivery.
 
 The working branch is `fix/google-password-setup`, based on `editor-refinement-v1` (`7b7ccc0`). Prior rollback tags are preserved. No new endpoint, table, migration or editor/collaboration implementation is part of this phase; no merge, push or deployment is authorized here.
+
+## Integrated audit (FIX-05)
+
+See [the final audit](FIX05_AUDIT.md) for results, limitations and the unperformed real-provider checklist. Set a temporary artifact root before running the complete browser suite to preserve approved screenshots and unrelated untracked files:
+
+```powershell
+$env:E2E_ARTIFACT_ROOT = Join-Path $env:TEMP ('god-notes-audit-' + [guid]::NewGuid().ToString('N'))
+Remove-Item Env:E2E_CASES -ErrorAction SilentlyContinue
+npm --prefix backend run test:e2e
+```
+
+For a read-only database baseline, run these from `backend`, with the existing dedicated local environment configured. Capture before tests, compare after all fixture cleanup, and keep the manifest outside Git. The helper refuses other database identities, never prints row contents, and compares full-row and schema digests as well as counts.
+
+```powershell
+$auditManifest = Join-Path $env:TEMP ('god-notes-baseline-' + [guid]::NewGuid().ToString('N') + '.json')
+node scripts/audit-baseline.mjs capture $auditManifest
+# Run local suites sequentially; do not share their database with concurrent suites.
+node scripts/audit-baseline.mjs compare $auditManifest
+```
