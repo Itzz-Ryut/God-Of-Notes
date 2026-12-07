@@ -3,8 +3,10 @@ import { Link, useSearchParams } from 'react-router-dom'
 import { Eye, EyeOff } from 'lucide-react'
 import { authApi } from './auth.api.js'
 import { getAuthErrorMessage, getAuthFieldErrors } from './authErrors.js'
+import { useAuth } from './auth.context.jsx'
 
 function ResetPasswordPage() {
+  const { user } = useAuth()
   const [searchParams] = useSearchParams()
   const urlToken =
     typeof searchParams.get('token') === 'string' ? searchParams.get('token') : ''
@@ -71,15 +73,15 @@ function ResetPasswordPage() {
       <div className="auth-page">
         <div className="auth-card">
           <h1 className="auth-brand">GoD of NOTES</h1>
-          <h2 className="auth-title">Password reset</h2>
+          <h2 className="auth-title">Password saved</h2>
           <div className="auth-success">
             <p>
-              Your password has been reset successfully. You can now sign in with your new
-              password.
+              Your password is ready. You can sign in with it using the same email
+              or username. If you use Google sign-in, it remains available.
             </p>
           </div>
           <div className="auth-links">
-            <Link to="/login">Go to sign in</Link>
+            <Link to={user ? '/documents' : '/login'}>{user ? 'Back to documents' : 'Go to sign in'}</Link>
           </div>
         </div>
       </div>
@@ -90,10 +92,11 @@ function ResetPasswordPage() {
     <div className="auth-page">
       <div className="auth-card">
         <h1 className="auth-brand">GoD of NOTES</h1>
-        <h2 className="auth-title">Reset password</h2>
+        <h2 className="auth-title">Choose your password</h2>
 
         <p className="auth-success">
-          Enter the reset token from the email and choose a new password.
+          Choose a password for your existing account. Opening the email link
+          fills in the reset token; you can also paste it below.
         </p>
 
         {formError && (
@@ -110,7 +113,7 @@ function ResetPasswordPage() {
             <input
               id="reset-token"
               className="form-input"
-              type="text"
+              type="password"
               autoComplete="off"
               spellCheck="false"
               value={token}
@@ -201,11 +204,12 @@ function ResetPasswordPage() {
           </div>
 
           <button className="btn btn-primary" type="submit" disabled={isSubmitting}>
-            {isSubmitting ? 'Resetting...' : 'Reset password'}
+            {isSubmitting ? 'Saving password...' : 'Save password'}
           </button>
         </form>
 
         <div className="auth-links">
+          <Link to="/forgot-password">Request a new password link</Link>
           <Link to="/login">Back to sign in</Link>
         </div>
       </div>

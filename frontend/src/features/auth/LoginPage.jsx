@@ -91,13 +91,12 @@ function LoginPage() {
         <div className='demo-access-notice'>
           <div className='demo-access-heading'>
             <span className='demo-access-icon'>ⓘ</span>
-            <strong>Demo access</strong>
+            <strong>Sign-in options</strong>
           </div>
 
           <p>
-            This project is currently in development. For the best demo
-            experience, sign in with Google. Password-based access is not
-            currently available.
+            Sign in with Google or your password. If you joined with Google,
+            use Forgot password to set a password for the same account.
           </p>
 
           <p className='demo-access-hint'>

@@ -2,9 +2,14 @@ import { useState } from 'react'
 import { Link } from 'react-router-dom'
 import { authApi } from './auth.api.js'
 import { getAuthErrorMessage, getAuthFieldErrors } from './authErrors.js'
+import { useAuth } from './auth.context.jsx'
 
 function ForgotPasswordPage() {
-  const [email, setEmail] = useState('')
+  const { user } = useAuth()
+  const [email, setEmail] = useState(null)
+  const emailValue = email ?? user?.email ?? ''
+  const returnPath = user ? '/documents' : '/login'
+  const returnLabel = user ? 'Back to documents' : 'Back to sign in'
   const [fieldErrors, setFieldErrors] = useState({})
   const [formError, setFormError] = useState(null)
   const [isSubmitting, setIsSubmitting] = useState(false)
@@ -21,8 +26,9 @@ function ForgotPasswordPage() {
     clearErrors()
 
     const errors = {}
-    const normalizedEmail = email.trim()
+    const normalizedEmail = emailValue.trim()
     if (!normalizedEmail) errors.email = 'Email is required'
+    else if (normalizedEmail.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) errors.email = 'Enter a valid email address'
     setFieldErrors(errors)
     if (Object.keys(errors).length > 0) return
 
@@ -53,13 +59,13 @@ function ForgotPasswordPage() {
           <h2 className="auth-title">Check your email</h2>
           <div className="auth-success">
             <p>
-              If an account exists for <strong>{requestedEmail}</strong>, we&apos;ve sent a
-              password reset link. Follow the link in the email to choose a new password.
+              If <strong>{requestedEmail}</strong> belongs to an eligible account,
+              you&apos;ll receive an email link to set or reset your password.
             </p>
-            <p>The reset link expires shortly, so use it soon.</p>
+            <p>The link expires in 15 minutes. Only the most recently requested link will work.</p>
           </div>
           <div className="auth-links">
-            <Link to="/login">Back to sign in</Link>
+            <Link to={returnPath}>{returnLabel}</Link>
           </div>
         </div>
       </div>
@@ -70,11 +76,11 @@ function ForgotPasswordPage() {
     <div className="auth-page">
       <div className="auth-card">
         <h1 className="auth-brand">GoD of NOTES</h1>
-        <h2 className="auth-title">Forgot password</h2>
+        <h2 className="auth-title">Set or reset password</h2>
 
         <p className="auth-success">
-          Enter the email address for your account and we&apos;ll send you a link to reset your
-          password.
+          Enter your account email to receive a password link. Verified Google accounts
+          can use the same link to set an initial password and keep Google sign-in.
         </p>
 
         {formError && (
@@ -93,7 +99,7 @@ function ForgotPasswordPage() {
               className="form-input"
               type="email"
               autoComplete="email"
-              value={email}
+              value={emailValue}
               onChange={(e) => {
                 setEmail(e.target.value)
                 clearErrors()
@@ -108,12 +114,12 @@ function ForgotPasswordPage() {
           </div>
 
           <button className="btn btn-primary" type="submit" disabled={isSubmitting}>
-            {isSubmitting ? 'Sending link...' : 'Send reset link'}
+            {isSubmitting ? 'Sending link...' : 'Send password link'}
           </button>
         </form>
 
         <div className="auth-links">
-          <Link to="/login">Back to sign in</Link>
+          <Link to={returnPath}>{returnLabel}</Link>
         </div>
       </div>
     </div>

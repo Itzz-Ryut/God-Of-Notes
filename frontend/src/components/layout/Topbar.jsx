@@ -26,7 +26,7 @@ function isValidIdentityColor(value) {
  * Menu behavior (F3.5): toggles open/closed on the trigger, closes on Escape
  * (returning focus to the trigger) and on outside pointer-down (listener
  * cleaned up on close/unmount). The menu contains only real, in-scope items —
- * Logout — with no invented account/settings routes. While the logout request
+ * Set/reset password and Logout, using existing routes. While the logout request
  * is running the item is disabled to prevent duplicate submissions; a failure
  * surfaces a concise inline error and leaves the user signed in so they can
  * retry.
@@ -169,6 +169,15 @@ export function Topbar({ sidebarOpen = false, onMenuToggle, menuTriggerRef }) {
                   {logoutError}
                 </p>
               )}
+              <button
+                type="button"
+                role="menuitem"
+                className="app-account-menu-item"
+                onClick={() => { closeMenu(); navigate('/forgot-password') }}
+                disabled={loggingOut}
+              >
+                Set or reset password
+              </button>
               <button
                 type="button"
                 role="menuitem"
