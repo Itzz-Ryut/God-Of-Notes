@@ -235,9 +235,10 @@ const markEmailVerificationVerified = async (
   const result = await db.query(
     `
       UPDATE email_verifications
-      SET verified_at = NOW()
+      SET verified_at = clock_timestamp()
       WHERE id = $1
         AND verified_at IS NULL
+        AND expires_at > clock_timestamp()
       RETURNING
         id,
         user_id,

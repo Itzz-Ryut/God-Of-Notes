@@ -13,6 +13,7 @@ import { assertLifecycleTestTarget, verifyLifecycleTestIdentity, assertNoPreexis
 // Refuse any connection before importing the application's database pool.
 assertLifecycleTestTarget(process.env.DATABASE_URL);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+const artifactRoot = process.env.E2E_ARTIFACT_ROOT ? path.resolve(process.env.E2E_ARTIFACT_ROOT) : root;
 const frontendOrigin = 'http://localhost:18765', backendOrigin = 'http://localhost:18766';
 process.env.FRONTEND_URL = frontendOrigin;
 process.env.NODE_ENV = 'test';
@@ -150,24 +151,28 @@ try {
   const ws = new WebSocket(browser.webSocketDebuggerUrl); await new Promise((resolve, reject) => { ws.addEventListener('open', resolve, { once: true }); ws.addEventListener('error', reject, { once: true }); }); cdp = new CDP(ws);
   const owner = await login(users[0]), editor = await login(users[1]), viewer = await login(users[2]);
   const cases = {
+    registrationaudit: async () => {
+      const { runRegistrationAudit } = await import('../../frontend/tests/security-audit.e2e.mjs');
+      await runRegistrationAudit({ cdp, newPage, goto, fill, click, evaluate, eventually, api, check, users, pool });
+    },
     passwordsetup: async () => {
       const { runPasswordSetup } = await import('../../frontend/tests/password-setup.e2e.mjs');
-      await runPasswordSetup({ cdp, root, newPage, goto, fill, click, evaluate, eventually, api, check, pool, transaction, users, frontendOrigin, backendOrigin });
+      await runPasswordSetup({ cdp, root: artifactRoot, newPage, goto, fill, click, evaluate, eventually, api, check, pool, transaction, users, frontendOrigin, backendOrigin });
     },
     titleautosave: async () => {
       const { runTitleAutosave } = await import('../../frontend/tests/title-autosave.e2e.mjs');
-      await runTitleAutosave({ owner, editor, viewer, users, cdp, root: process.env.E2E_TITLE_ARTIFACT_ROOT ? path.resolve(process.env.E2E_TITLE_ARTIFACT_ROOT) : root, createDoc, grant, openDoc, type, saved, evaluate, eventually, fill, click, goto, check, api, transport, realtime });
+      await runTitleAutosave({ owner, editor, viewer, users, cdp, root: process.env.E2E_TITLE_ARTIFACT_ROOT ? path.resolve(process.env.E2E_TITLE_ARTIFACT_ROOT) : artifactRoot, createDoc, grant, openDoc, type, saved, evaluate, eventually, fill, click, goto, check, api, transport, realtime });
     },
     editorux: async () => {
       const { runEditorUx } = await import('../../frontend/tests/editor-ux.e2e.mjs');
-      await runEditorUx({ owner, editor, viewer, users, cdp, root, createDoc, grant, openDoc, type, saved, evaluate, eventually, fill, click, goto, check });
+      await runEditorUx({ owner, editor, viewer, users, cdp, root: artifactRoot, createDoc, grant, openDoc, type, saved, evaluate, eventually, fill, click, goto, check });
     },
     polish: async () => {
       const ws = await workspace(owner, 'Design review workspace');
       const doc = await createDoc(owner, 'Quarterly planning notes');
       await api(owner, `/workspaces/${ws.id}/documents`, 'POST', { documentId: doc.id });
       await api(owner, `/workspaces/${ws.id}/members`, 'POST', { userId: users[1].id, role: 'EDITOR' });
-      const shots = path.join(root, 'docs/screenshots/ui-polish');
+      const shots = path.join(artifactRoot, 'docs/screenshots/ui-polish');
       await mkdir(shots, {recursive: true});
       const screenshot = async name => {
         await delay(250);
@@ -213,8 +218,8 @@ try {
       await eventually(() => evaluate(owner, `!document.querySelector('[aria-label="Share document"][role="dialog"]') && !document.getElementById('root').inert`), 'sharing closes and releases background');
       await api(owner, `/documents/${doc.id}`, 'DELETE');
       await goto(owner, '/documents');
-      await eventually(() => evaluate(owner, `!document.querySelector('section[aria-busy="true"]')`), 'normal list loads');
-      assert.ok(!(await body(owner)).includes(doc.title));
+      await eventually(() => evaluate(owner, `!!document.querySelector('.documents-page') && !document.querySelector('section[aria-busy="true"]')`), 'normal list loads');
+      assert.ok(!(await evaluate(owner, `!!document.querySelector('a[href="/documents/${doc.id}"]')`)));
       await goto(owner, `/workspaces/${ws.id}`); await waitText(owner, doc.title);
       await goto(owner, '/trash'); await waitText(owner, doc.title);
       check(true, 'Light/dark desktop/mobile screenshots: opaque dialogs, inert background, focus trap/restore, responsive workspace, personal trash separation and workspace access');
@@ -254,7 +259,10 @@ try {
       await Promise.all([type(owner, 'owner '), type(editor, 'editor ')]); await Promise.all([saved(owner), saved(editor)]);
       await eventually(async () => { const a = await docText(owner), b = await docText(editor), c = await docText(viewer); return a.includes('owner') && a.includes('editor') && a === b && b === c; }, 'convergence');
       check(true, 'Concurrent authenticated editors converge with the live read-only viewer and presence');
-      await evaluate(editor, `(() => {const el = document.querySelector('.ProseMirror'); el.focus(); const r=document.createRange(); r.selectNodeContents(el.querySelector('p').firstChild); const s=getSelection(); s.removeAllRanges(); s.addRange(r)})()`);
+      // Presence can insert a non-text cursor widget as the first child. Select
+      // the paragraph, not that widget, so this fixture always selects text.
+      await evaluate(editor, `(() => {const el = document.querySelector('.ProseMirror'); el.focus(); const r=document.createRange(); r.selectNodeContents(el.querySelector('p')); const s=getSelection(); s.removeAllRanges(); s.addRange(r)})()`);
+      await eventually(() => evaluate(editor, `getSelection().toString().length > 0`), 'nonempty remote selection fixture');
       await eventually(() => evaluate(owner, `!!document.querySelector('[aria-label="${users[1].username} cursor"]')`), 'remote cursor');
       await eventually(() => evaluate(owner, `!!document.querySelector('.ProseMirror span[style*="background-color"]')`), 'remote selection highlight');
       assert.equal(await evaluate(owner, `document.querySelector('[aria-label="${users[1].username} cursor"]').style.borderLeftColor`), 'rgb(101, 67, 33)');

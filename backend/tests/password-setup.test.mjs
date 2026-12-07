@@ -76,9 +76,14 @@ before(() => {
     assert.equal(String(url), 'https://api.brevo.com/v3/smtp/email', 'External network access is forbidden');
     const payload = JSON.parse(options.body);
     const link = payload.textContent.match(/http:\/\/localhost:18765\/reset-password\?token=[a-f0-9]+/)?.[0];
-    assert.ok(link, 'Expected reset link in intercepted email');
-    const token = new URL(link).searchParams.get('token'); secrets.push(token);
-    mail.push({ email: payload.to[0].email, token });
+    if (link) {
+      const token = new URL(link).searchParams.get('token'); secrets.push(token);
+      mail.push({ email: payload.to[0].email, token });
+    } else {
+      const otp = payload.textContent.match(/\b\d{6}\b/)?.[0];
+      assert.ok(otp, 'Expected verification OTP in intercepted email'); secrets.push(otp);
+      mail.push({ email: payload.to[0].email, otp });
+    }
     return new Response(JSON.stringify(failMail ? {} : { messageId: 'intercepted' }), { status: failMail ? 503 : 201 });
   };
   googleClient.getToken = async () => ({ tokens: { id_token: 'intercepted-id-token' } });
@@ -128,6 +133,41 @@ test('Google-only setup preserves identity, Google linkage, documents, workspace
   assert.equal(req.user.id, user.id, 'Existing JWT sessions retain their prior validity');
   const credential = await repo.findPasswordCredentialByUserId(user.id);
   assert.match(credential.password_hash, /^\$2[aby]\$12\$/);
+});
+
+test('registration, verification, login and verification expiry use the existing real auth services', async () => {
+  const email = `${randomUUID()}@password-setup.invalid`, chosen = password();
+  const registered = await auth.register({ username: `reg_${randomUUID().slice(0,16)}`, email, password: chosen });
+  userIds.push(registered.user.id);
+  assert.equal(registered.user.emailVerified, false);
+  assert.ok(!('password_hash' in registered.user) && !('accessToken' in registered), 'Registration returns only public data');
+  await assert.rejects(auth.login({ identifier: email, password: chosen }), e => e.statusCode === 403);
+  const otp = mail.filter(m => m.email === email).at(-1).otp;
+  await assert.rejects(auth.verifyEmail({ email, otp: otp === '000000' ? '111111' : '000000' }), e => e.statusCode === 400);
+  await auth.verifyEmail({ email, otp });
+  assert.equal((await auth.login({ identifier: email, password: chosen })).user.id, registered.user.id);
+  await assert.rejects(auth.verifyEmail({ email, otp }), e => e.statusCode === 409);
+  const secondEmail = `${randomUUID()}@password-setup.invalid`;
+  const second = await auth.register({ username: `reg_${randomUUID().slice(0,16)}`, email: secondEmail, password: password() }); userIds.push(second.user.id);
+  const expiredOtp = mail.filter(m => m.email === secondEmail).at(-1).otp;
+  await pool.query("UPDATE email_verifications SET expires_at=clock_timestamp()-interval '1 second' WHERE user_id=$1", [second.user.id]);
+  await assert.rejects(auth.verifyEmail({ email: secondEmail, otp: expiredOtp }), e => e.statusCode === 400);
+  assert.equal((await repo.findUserById(second.user.id)).email_verified, false);
+});
+
+test('email-verification expiry is enforced again after bcrypt and transaction lock waiting', async () => {
+  const email = `${randomUUID()}@password-setup.invalid`;
+  const registered = await auth.register({ username: `reg_${randomUUID().slice(0,16)}`, email, password: password() }); userIds.push(registered.user.id);
+  const otp = mail.filter(m => m.email === email).at(-1).otp;
+  let release, entered; const ready = new Promise(resolve => { entered = resolve }); const gate = new Promise(resolve => { release = resolve });
+  const holding = transaction(async () => { entered(); await gate }); await ready;
+  const verification = auth.verifyEmail({ email, otp }).then(() => true, () => false);
+  try {
+    await delay(600);
+    await pool.query("UPDATE email_verifications SET expires_at=clock_timestamp()-interval '1 second' WHERE user_id=$1", [registered.user.id]);
+  } finally { release(); await holding; }
+  assert.equal(await verification, false, 'An OTP that expired while waiting must not be consumed');
+  assert.equal((await repo.findUserById(registered.user.id)).email_verified, false);
 });
 
 test('existing password reset updates the same credential and replaces the old password', async () => {

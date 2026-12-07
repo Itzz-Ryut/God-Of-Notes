@@ -33,8 +33,9 @@ const handleGoogleCallback = async (code) => {
 
   try {
     googleUser = await getGoogleUser(code);
-  } catch (error) {
-    console.log("GOOGLE ERROR: ", error);
+  } catch {
+    // Provider exceptions can include OAuth credentials, codes and ID tokens.
+    console.log(JSON.stringify({ service: 'google-auth', stage: 'identity-verification-failed' }));
 
     throw new AppError(
       401,

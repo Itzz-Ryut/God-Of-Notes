@@ -66,6 +66,8 @@ function VerifyEmailPage() {
   const handleResend = async () => {
     if (isResending || !email.trim() || isVerified) return
     setIsResending(true)
+    setFormError(null)
+    setFieldErrors({})
     setResendMessage(null)
     try {
       await authApi.resendVerification({ email: email.trim() })
