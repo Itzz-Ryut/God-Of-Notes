@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
+import { Bold, Italic, Strikethrough, Underline, Code, SquareCode, Pilcrow, Heading2, Quote, List, ListOrdered, Outdent, ChevronDown, ChevronUp } from 'lucide-react'
 import { EditorState } from 'prosemirror-state'
 import { EditorView } from 'prosemirror-view'
 import { keymap } from 'prosemirror-keymap'
@@ -19,6 +20,11 @@ import { canEditDocument, isDocumentOwner } from './documentLifecycle.js'
 import { editorSchema, normalizeStoredContent, strictContent } from './prosemirrorSchema.js'
 
 const TITLE_MAX = 255
+const TOOLBAR_VISIBILITY_KEY = 'god-notes:formatting-toolbar-visible'
+const TOOL_ICONS = {
+  Bold, Italic, Strike: Strikethrough, Underline, Code, 'Code block': SquareCode,
+  Paragraph: Pilcrow, Heading: Heading2, Quote, Bullets: List, Numbered: ListOrdered, Lift: Outdent,
+}
 
 function buildInputRules(schema) {
   const rules = [...smartQuotes.concat(emDash, ellipsis)]
@@ -137,6 +143,30 @@ function DocumentEditor({ document, onLifecycleCompleted, onRefresh }) {
   const mountRef = useRef(null)
   const viewRef = useRef(null)
   const [toolbarState, setToolbarState] = useState({ marks: {}, block: null, blockHasAttr: null })
+  const [toolbarVisible, setToolbarVisible] = useState(() => {
+    try { return globalThis.localStorage?.getItem(TOOLBAR_VISIBILITY_KEY) !== 'false' }
+    catch { return true }
+  })
+  const [focusedTool, setFocusedTool] = useState('Bold')
+
+  const toggleToolbar = () => {
+    const visible = !toolbarVisible
+    setToolbarVisible(visible)
+    try { globalThis.localStorage?.setItem(TOOLBAR_VISIBILITY_KEY, String(visible)) }
+    catch { /* Storage restrictions must not prevent formatting. */ }
+  }
+
+  const navigateToolbar = (event) => {
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
+    const buttons = [...event.currentTarget.querySelectorAll('button:not(:disabled)')]
+    if (!buttons.length) return
+    const current = buttons.indexOf(event.target)
+    const index = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1
+      : (current + (event.key === 'ArrowRight' ? 1 : -1) + buttons.length) % buttons.length
+    event.preventDefault()
+    buttons[index].focus()
+    buttons[index].scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }
 
   const deriveBlock = ($from) => {
     // Inspect from deepest block outward. Containers (list/quote/heading/code)
@@ -444,11 +474,13 @@ function DocumentEditor({ document, onLifecycleCompleted, onRefresh }) {
         </p>
       ) : null}
       {forbidden ? <p className="document-save-hint">Read access does not imply save access — the server decides.</p> : null}
+      </div>
       {isEditable && (
-        <div className="document-toolbar" role="toolbar" aria-label="Formatting">
+        <div className="document-toolbar-dock">
+        <div id="document-formatting-toolbar" className="document-toolbar" role="toolbar" aria-label="Formatting"
+          aria-orientation="horizontal" hidden={!toolbarVisible} onKeyDown={navigateToolbar}>
           {groups.map(([sectionLabel, items]) => (
-            <div key={sectionLabel} className="document-toolbar-section">
-              <span className="document-toolbar-section-label">{sectionLabel}</span>
+            <div key={sectionLabel} className="document-toolbar-section" role="group" aria-label={sectionLabel}>
               {items.map(([toolLabel, fn]) => {
                 let active = false; let ariaPressed = 'false'
                 if (toolLabel === 'Bold') { active = toolbarState.marks.strong === true; ariaPressed = active ? 'true' : 'false' }
@@ -463,19 +495,30 @@ function DocumentEditor({ document, onLifecycleCompleted, onRefresh }) {
                 else if (toolLabel === 'Quote') { active = toolbarState.block === 'blockquote'; ariaPressed = active ? 'true' : 'false' }
                 else if (toolLabel === 'Code block') { active = toolbarState.block === 'code_block'; ariaPressed = active ? 'true' : 'false' }
                 const cls = active ? 'document-toolbar-button document-toolbar-button-active' : 'document-toolbar-button'
+                const Icon = TOOL_ICONS[toolLabel]
                 return (
                   <button key={toolLabel} type="button" className={cls}
                     onPointerDown={(e) => { e.preventDefault() }}
-                    onClick={fn} disabled={!editEnabled} aria-pressed={ariaPressed} aria-label={toolLabel}>
-                    {toolLabel}
+                    onFocus={() => setFocusedTool(toolLabel)} tabIndex={focusedTool === toolLabel ? 0 : -1}
+                    onClick={fn} disabled={!editEnabled} aria-pressed={toolLabel === 'Lift' ? undefined : ariaPressed}
+                    aria-label={toolLabel} title={toolLabel}>
+                    <Icon size={18} aria-hidden="true" />
                   </button>
                 )
               })}
             </div>
           ))}
         </div>
+        <button type="button" className="document-toolbar-toggle"
+          aria-label={toolbarVisible ? 'Hide formatting toolbar' : 'Show formatting toolbar'}
+          title={toolbarVisible ? 'Hide formatting toolbar' : 'Show formatting toolbar'}
+          aria-expanded={toolbarVisible} aria-controls="document-formatting-toolbar"
+          onPointerDown={(event) => event.preventDefault()} onClick={toggleToolbar}>
+          {!toolbarVisible && <span>Formatting</span>}
+          {toolbarVisible ? <ChevronUp size={18} aria-hidden="true" /> : <ChevronDown size={18} aria-hidden="true" />}
+        </button>
+        </div>
       )}
-      </div>
       <div ref={mountRef} className="document-editor-content document-editor-editable" aria-label="Document content" />
       {shareOpen && (
         <SharePanel document={document} onClose={() => setShareOpen(false)} />

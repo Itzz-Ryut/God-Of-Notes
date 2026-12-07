@@ -75,7 +75,7 @@ async function goto(page, route) {
   await eventually(() => evaluate(page, `(location.pathname === ${JSON.stringify(route.split('?')[0])} || location.pathname === '/login') && document.readyState === 'complete'`), `navigate ${route}`);
 }
 async function click(page, text, scope = 'document') {
-  await eventually(() => evaluate(page, `(() => { const el = [...${scope}.querySelectorAll('button,a')].find(e => e.textContent.trim() === ${JSON.stringify(text)} && !e.disabled); if (!el) return false; const menu = el.closest('details'); if (menu) menu.open = true; el.click(); return true })()`), `click ${text}`);
+  await eventually(() => evaluate(page, `(() => { const el = [...${scope}.querySelectorAll('button,a')].find(e => (e.textContent.trim() === ${JSON.stringify(text)} || e.getAttribute('aria-label') === ${JSON.stringify(text)}) && !e.disabled); if (!el) return false; const menu = el.closest('details'); if (menu) menu.open = true; el.click(); return true })()`), `click ${text}`);
 }
 async function fill(page, selector, value) {
   await eventually(() => evaluate(page, `(() => { const el = document.querySelector(${JSON.stringify(selector)}); if (!el || el.disabled) return false; const setter = Object.getOwnPropertyDescriptor(el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype, 'value').set; setter.call(el, ${JSON.stringify(value)}); el.dispatchEvent(new Event('input', { bubbles: true })); return true })()`), `fill ${selector}`);
