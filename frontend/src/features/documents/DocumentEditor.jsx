@@ -341,29 +341,51 @@ function DocumentEditor({ document, onLifecycleCompleted, onRefresh }) {
     <section className="document-editor" aria-label="Document editor">
       <div className="document-editor-header">
       <div className="document-editor-header-top">
+        <nav className="document-breadcrumb" aria-label="Document breadcrumb">
+          <Link to="/documents">Documents</Link>
+          <span aria-hidden="true">/</span>
+          <span aria-current="page">Document</span>
+        </nav>
+        <div className="document-collaborators" role="list" aria-label="Collaborators present">
+          {collaboration.participants.map((participant) => (
+            <span key={participant.userId} role="listitem" className="document-collaborator"
+              aria-label={participant.username} title={participant.username}
+              style={{ '--collaborator-color': participant.identityColor }}>
+              <span aria-hidden="true">{participant.username.slice(0, 2).toUpperCase()}</span>
+            </span>
+          ))}
+        </div>
+        <div className="document-savebar">
+          <span role="status" aria-live="polite" className={isDirty ? 'document-dirty' : 'document-clean'}>
+            {isSaving ? 'Saving…' : isDirty ? 'Unsaved changes' : collaboration.phase === 'saved' ? 'Saved' : collaboration.phase.replaceAll('-', ' ')}
+          </span>
+          {isOwner && document.documentState === 'ACTIVE' && !lifecycleActive && (
+            <button type="button" className="btn btn-secondary document-share-trigger"
+              onClick={() => setShareOpen(true)} aria-label="Share document">Share</button>
+          )}
+          {isEditable && (
+            <button type="button" className="btn btn-primary" onClick={handleSave}
+              title="Save document title" disabled={isSaving || lifecycleActive || title === savedTitle}>
+              {isSaving ? 'Saving…' : 'Save'}
+            </button>
+          )}
+        </div>
+        <DocumentLifecycleActions document={document} userId={user?.id} disabled={isSaving}
+          dirty={isDirty} onCompleted={onLifecycleCompleted} onRefresh={onRefresh} onActiveChange={setLifecycleActive} />
+      </div>
         <div className="document-meta" aria-label="Document lifecycle">
           {document.documentState === 'OWNER_TRASHED' && <span className="document-state">In owner trash</span>}
           {document.ownerId === null && <span className="document-state">Workspace-managed (no personal owner)</span>}
           {!isEditable && <span className="document-access">Read-only</span>}
           {document.documentState === 'OWNER_TRASHED' && isEditable && <span>Editing through workspace access</span>}
         </div>
-        <DocumentLifecycleActions document={document} userId={user?.id} disabled={isSaving}
-          dirty={isDirty} onCompleted={onLifecycleCompleted} onRefresh={onRefresh} onActiveChange={setLifecycleActive} />
-        <Link
-          to="/documents"
-          className="btn btn-secondary"
-          style={{ padding: '0.35rem 0.6rem', fontSize: '0.875rem', textDecoration: 'none' }}
-        >
-          ← Documents
-        </Link>
-    </div>
         <label className="document-title-field">
-        <span className="document-title-label">Title</span>
         <input
           id="document-title"
           name="documentTitle"
           className="document-title-input"
           type="text"
+          aria-label="Document title"
           value={title}
           maxLength={TITLE_MAX + 20}
           readOnly={!isEditable || lifecycleActive || isSaving}
@@ -380,32 +402,8 @@ function DocumentEditor({ document, onLifecycleCompleted, onRefresh }) {
           {titleError}
         </p>
       ) : null}
-      <div className="document-savebar" role="status" aria-live="polite">
-        <span className={isDirty ? 'document-dirty' : 'document-clean'}>
-          {isSaving ? 'Saving…' : isDirty ? 'Unsaved changes' : collaboration.phase === 'saved' ? 'Saved' : collaboration.phase.replaceAll('-', ' ')}
-        </span>
-        <div className="document-savebar-actions">
-          {isOwner && document.documentState === 'ACTIVE' && !lifecycleActive && (
-            <button
-              type="button"
-              className="btn btn-secondary document-share-trigger"
-              onClick={() => setShareOpen(true)}
-              aria-label="Share document"
-            >
-              Share
-            </button>
-          )}
-          {isEditable && (
-            <button type="button" className="btn btn-primary" onClick={handleSave} disabled={isSaving || lifecycleActive || title === savedTitle}>
-              {isSaving ? 'Saving…' : 'Save'}
-            </button>
-          )}
-        </div>
-      </div>
       <div className="document-save-hint" role="status" aria-live="polite">
-        <p>Content saves automatically after persistence confirmation. Save updates the title.</p>
         {collaboration.message && <p>{collaboration.message}</p>}
-        {collaboration.participants.length > 0 && <p>Present: {collaboration.participants.map(p => p.username).join(', ')}</p>}
         {collaboration.outcome === 'retryable' && <button className="btn btn-secondary" type="button" onClick={() => collaboration.session.current?.retry()}>Retry unsaved update</button>}
         {['recovery-required', 'reconnecting'].includes(collaboration.phase) && <button className="btn btn-secondary" type="button" onClick={() => collaboration.session.current?.reconnect()}>Reconnect and recheck access</button>}
         {collaboration.recovery && <>

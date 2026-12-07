@@ -146,6 +146,10 @@ try {
   const ws = new WebSocket(browser.webSocketDebuggerUrl); await new Promise((resolve, reject) => { ws.addEventListener('open', resolve, { once: true }); ws.addEventListener('error', reject, { once: true }); }); cdp = new CDP(ws);
   const owner = await login(users[0]), editor = await login(users[1]), viewer = await login(users[2]);
   const cases = {
+    editorux: async () => {
+      const { runEditorUx } = await import('../../frontend/tests/editor-ux.e2e.mjs');
+      await runEditorUx({ owner, editor, viewer, users, cdp, root, createDoc, grant, openDoc, type, saved, evaluate, eventually, fill, click, goto, check });
+    },
     polish: async () => {
       const ws = await workspace(owner, 'Design review workspace');
       const doc = await createDoc(owner, 'Quarterly planning notes');
@@ -233,7 +237,8 @@ try {
     collaboration: async () => {
       const doc = await createDoc(owner, 'E2E concurrent'); await grant(owner, doc.id, users[1], 'EDITOR'); await grant(owner, doc.id, users[2], 'VIEWER');
       await Promise.all([openDoc(owner, doc.id), openDoc(editor, doc.id), openDoc(viewer, doc.id, false)]);
-      await waitText(owner, users[1].username); await waitText(editor, users[2].username);
+      await eventually(() => evaluate(owner, `!!document.querySelector('.document-collaborator[aria-label="${users[1].username}"]')`), 'editor presence avatar');
+      await eventually(() => evaluate(editor, `!!document.querySelector('.document-collaborator[aria-label="${users[2].username}"]')`), 'viewer presence avatar');
       await Promise.all([type(owner, 'owner '), type(editor, 'editor ')]); await Promise.all([saved(owner), saved(editor)]);
       await eventually(async () => { const a = await docText(owner), b = await docText(editor), c = await docText(viewer); return a.includes('owner') && a.includes('editor') && a === b && b === c; }, 'convergence');
       check(true, 'Concurrent authenticated editors converge with the live read-only viewer and presence');
