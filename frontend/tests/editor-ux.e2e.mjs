@@ -15,7 +15,7 @@ export async function runEditorUx({ owner, editor, viewer, users, cdp, root, cre
   await grant(owner, doc.id, users[2], 'VIEWER');
   await openDoc(owner, doc.id); await openDoc(editor, doc.id); await openDoc(viewer, doc.id, false);
   await eventually(() => evaluate(owner, `document.body.innerText.includes(${JSON.stringify(users[1].username)}) || !!document.querySelector('[aria-label=${JSON.stringify(users[1].username)}]')`), 'collaborator presence');
-  const shots = path.join(root, 'docs/screenshots/editor-refinement');
+  const shots = path.resolve(root, process.env.E2E_EDITOR_SCREENSHOTS || 'docs/screenshots/editor-refinement');
   await mkdir(shots, { recursive: true });
   await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'dark' }] }, owner.sessionId);
   for (const [size, width, height] of [['desktop', 1440, 1000], ['mobile', 390, 844]]) {
@@ -38,10 +38,10 @@ export async function runEditorUx({ owner, editor, viewer, users, cdp, root, cre
     check(true, 'Compact header has breadcrumbs, an accessible editable title and identity-color collaborator avatars');
   }
   await fill(owner, '#document-title', 'Quarterly planning notes — reviewed');
-  await click(owner, 'Save'); await saved(owner);
+  await saved(owner);
   await openDoc(owner, doc.id);
   assert.equal(await evaluate(owner, `document.querySelector('#document-title').value`), 'Quarterly planning notes — reviewed');
-  check(true, 'Existing manual title Save persists across reload');
+  check(true, 'Automatic title persistence survives reload');
   assert.ok(await evaluate(viewer, `document.querySelector('#document-title').readOnly && !document.querySelector('[aria-label="Formatting"]')`));
   assert.ok(await evaluate(owner, `!!document.querySelector('[aria-label="Personal document actions"]') && !!document.querySelector('[aria-label="Share document"]')`));
   await type(editor, 'Shared '); await saved(editor);

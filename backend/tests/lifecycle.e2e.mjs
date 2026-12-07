@@ -46,7 +46,7 @@ class CDP {
   constructor(ws) { this.ws = ws; this.next = 0; this.pending = new Map(); this.events = []; ws.addEventListener('message', event => {
     const message = JSON.parse(event.data);
     if (message.id) { const request = this.pending.get(message.id); if (request) { clearTimeout(request.timer); this.pending.delete(message.id); message.error ? request.reject(new Error(JSON.stringify(message.error))) : request.resolve(message.result); } }
-    else if (message.method === 'Page.javascriptDialogOpening' && message.params.type === 'beforeunload') this.send('Page.handleJavaScriptDialog', {accept:true}, message.sessionId).catch(() => {});
+    else if (message.method === 'Page.javascriptDialogOpening' && message.params.type === 'beforeunload') { this.events.push(message); this.send('Page.handleJavaScriptDialog', {accept:true}, message.sessionId).catch(() => {}); }
     else if (['Runtime.exceptionThrown', 'Log.entryAdded'].includes(message.method)) this.events.push(message);
   }); ws.addEventListener('close', () => { for (const request of this.pending.values()) { clearTimeout(request.timer); request.reject(new Error('Test browser closed')); } this.pending.clear(); }); }
   send(method, params = {}, sessionId) {
@@ -109,13 +109,13 @@ async function login(user) {
 async function createDoc(page, title, content = {}) { return (await api(page, '/documents', 'POST', { title, content })).document; }
 async function openDoc(page, id, editable = true) {
   await goto(page, `/documents/${id}`);
-  await eventually(() => evaluate(page, `!!document.querySelector('.ProseMirror[contenteditable="${editable}"]') && [...document.querySelectorAll('.document-savebar span')].some(e => e.textContent === 'Saved')`), `document ${id} ready`);
+  await eventually(() => evaluate(page, `!!document.querySelector('.ProseMirror[contenteditable="${editable}"]') && [...document.querySelectorAll('.document-title-status [role="status"]')].some(e => e.textContent === 'Saved')`), `document ${id} ready`);
 }
 async function type(page, text) {
   await evaluate(page, `document.querySelector('.ProseMirror').focus()`);
   await cdp.send('Input.insertText', { text }, page.sessionId);
 }
-async function saved(page) { await eventually(() => evaluate(page, `[...document.querySelectorAll('.document-savebar span')].some(e => e.textContent === 'Saved')`), 'persistence acknowledgement'); }
+async function saved(page) { await eventually(() => evaluate(page, `[...document.querySelectorAll('.document-title-status [role="status"]')].some(e => e.textContent === 'Saved')`), 'persistence acknowledgement'); }
 const docText = page => evaluate(page, `document.querySelector('.ProseMirror')?.textContent ?? ''`);
 const grant = (page, id, user, permission) => api(page, `/authorization/documents/${id}/permissions`, 'POST', { userId: user.id, permission });
 async function workspace(page, name) { return (await api(page, '/workspaces', 'POST', { name })).workspace; }
@@ -146,6 +146,10 @@ try {
   const ws = new WebSocket(browser.webSocketDebuggerUrl); await new Promise((resolve, reject) => { ws.addEventListener('open', resolve, { once: true }); ws.addEventListener('error', reject, { once: true }); }); cdp = new CDP(ws);
   const owner = await login(users[0]), editor = await login(users[1]), viewer = await login(users[2]);
   const cases = {
+    titleautosave: async () => {
+      const { runTitleAutosave } = await import('../../frontend/tests/title-autosave.e2e.mjs');
+      await runTitleAutosave({ owner, editor, viewer, users, cdp, root, createDoc, grant, openDoc, type, saved, evaluate, eventually, fill, click, goto, check, api, transport, realtime });
+    },
     editorux: async () => {
       const { runEditorUx } = await import('../../frontend/tests/editor-ux.e2e.mjs');
       await runEditorUx({ owner, editor, viewer, users, cdp, root, createDoc, grant, openDoc, type, saved, evaluate, eventually, fill, click, goto, check });
@@ -227,12 +231,12 @@ try {
       // Native selection and the actual toolbar create a formatted rich-text span.
       await evaluate(owner, `(() => { const text = document.querySelector('.ProseMirror p').firstChild; const range = document.createRange(); range.selectNodeContents(text); const selection = getSelection(); selection.removeAllRanges(); selection.addRange(range); document.querySelector('.ProseMirror').focus() })()`);
       await delay(120); await click(owner, 'Bold'); await saved(owner);
-      await fill(owner, '#document-title', 'E2E rich renamed'); await click(owner, 'Save'); await saved(owner);
+      await fill(owner, '#document-title', 'E2E rich renamed'); await saved(owner);
       const persisted = (await api(owner, `/documents/${id}`)).document;
       assert.equal(persisted.title, 'E2E rich renamed'); assert.ok(JSON.stringify(persisted.content).includes('strong'));
       await openDoc(owner, id); assert.equal(await docText(owner), 'Rich content');
       assert.ok(await evaluate(owner, `!!document.querySelector('.ProseMirror strong')`));
-      check(true, 'UI creation, rich formatting, title save and reload preserve persisted content');
+      check(true, 'UI creation, rich formatting, title autosave and reload preserve persisted content');
     },
     collaboration: async () => {
       const doc = await createDoc(owner, 'E2E concurrent'); await grant(owner, doc.id, users[1], 'EDITOR'); await grant(owner, doc.id, users[2], 'VIEWER');
@@ -258,7 +262,7 @@ try {
       await eventually(async () => (await docText(owner)).includes('committed'), 'publication reset');
       check(true, 'Committed publication failure obtains authoritative state without a forbidden result');
       let release; const promise = new Promise(resolve => {release = resolve}); gate = { id: doc.id, promise, release };
-      await type(owner, 'pending '); await waitText(owner, 'Unsaved changes');
+      await type(owner, 'pending '); await waitText(owner, 'Pending');
       await eventually(() => gate.entered, 'pending persistence in flight');
       for (const socket of transport.io.sockets.sockets.values()) {
         if (socket.data.actor?.userId === users[0].id) socket.conn.close();
