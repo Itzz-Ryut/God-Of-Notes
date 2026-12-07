@@ -17,7 +17,11 @@ const frontendOrigin = 'http://localhost:18765', backendOrigin = 'http://localho
 process.env.FRONTEND_URL = frontendOrigin;
 process.env.NODE_ENV = 'test';
 // No external mail or OAuth services are exercised by this local harness.
-process.env.GOOGLE_CLIENT_ID = ''; process.env.GOOGLE_CLIENT_SECRET = ''; process.env.GOOGLE_REDIRECT_URI = ''; process.env.BREVO_API_KEY = ''; process.env.BREVO_SENDER_EMAIL = '';
+const passwordSetupCase = !process.env.E2E_CASES || process.env.E2E_CASES.split(',').includes('passwordsetup');
+process.env.GOOGLE_CLIENT_ID = passwordSetupCase ? 'intercepted-client' : '';
+process.env.GOOGLE_CLIENT_SECRET = passwordSetupCase ? 'intercepted-secret' : '';
+process.env.GOOGLE_REDIRECT_URI = passwordSetupCase ? backendOrigin + '/api/auth/google/callback' : '';
+process.env.BREVO_API_KEY = ''; process.env.BREVO_SENDER_EMAIL = '';
 const { default: pool } = await import('../src/database/pool.js');
 const originalConnect = pool.connect.bind(pool);
 pool.connect = callback => {
@@ -146,9 +150,13 @@ try {
   const ws = new WebSocket(browser.webSocketDebuggerUrl); await new Promise((resolve, reject) => { ws.addEventListener('open', resolve, { once: true }); ws.addEventListener('error', reject, { once: true }); }); cdp = new CDP(ws);
   const owner = await login(users[0]), editor = await login(users[1]), viewer = await login(users[2]);
   const cases = {
+    passwordsetup: async () => {
+      const { runPasswordSetup } = await import('../../frontend/tests/password-setup.e2e.mjs');
+      await runPasswordSetup({ cdp, root, newPage, goto, fill, click, evaluate, eventually, api, check, pool, transaction, users, frontendOrigin, backendOrigin });
+    },
     titleautosave: async () => {
       const { runTitleAutosave } = await import('../../frontend/tests/title-autosave.e2e.mjs');
-      await runTitleAutosave({ owner, editor, viewer, users, cdp, root, createDoc, grant, openDoc, type, saved, evaluate, eventually, fill, click, goto, check, api, transport, realtime });
+      await runTitleAutosave({ owner, editor, viewer, users, cdp, root: process.env.E2E_TITLE_ARTIFACT_ROOT ? path.resolve(process.env.E2E_TITLE_ARTIFACT_ROOT) : root, createDoc, grant, openDoc, type, saved, evaluate, eventually, fill, click, goto, check, api, transport, realtime });
     },
     editorux: async () => {
       const { runEditorUx } = await import('../../frontend/tests/editor-ux.e2e.mjs');
