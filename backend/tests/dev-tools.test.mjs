@@ -42,25 +42,38 @@ for (const overrides of [
   const result = run('await import("./scripts/seed-test-users.mjs")', {NODE_ENV:"development", TEST_USER_PASSWORD:"test-password-only", ...overrides});
   assert.notEqual(result.status,0);
 });
-test("seed is idempotent, verified, hashed and authenticatable on the dedicated local database", async () => {
+test("seed is idempotent, verified, hashed and authenticatable with isolated local fixtures", async () => {
   assertLifecycleTestTarget(process.env.DATABASE_URL);
-  const client=new pg.Client({connectionString:process.env.DATABASE_URL});
+  const client = new pg.Client({ connectionString: process.env.DATABASE_URL });
   await client.connect();
-  const created=[];
+  const created = [], originalMode = process.env.NODE_ENV;
+  let applicationPool;
+  const namespace = randomUUID().replaceAll('-', '').slice(0,12);
+  const emails = ['owner','editor','viewer'].map(name => `${name}.${namespace}@example.test`);
   try {
     await verifyLifecycleTestIdentity(client);
-    const emails=["owner@example.test","editor@example.test","viewer@example.test"];
-    const before=await client.query("SELECT id,email FROM users WHERE email=ANY($1)",[emails]);
-    assert.equal(before.rowCount,0,"Seed integration test requires unused reserved addresses");
-    const password=`Local-${randomUUID()}!`;
-    const invoke=()=>run('await import("./scripts/seed-test-users.mjs")',{NODE_ENV:"development",DATABASE_URL:process.env.DATABASE_URL,TEST_USER_PASSWORD:password});
-    const first=invoke();
-    const seeded=await client.query("SELECT u.*,p.password_hash FROM users u JOIN password_credentials p ON p.user_id=u.id WHERE email=ANY($1) ORDER BY email",[emails]);
-    created.push(...seeded.rows.map(row=>row.id));
-    assert.equal(first.status,0,first.stderr); assert.equal(seeded.rowCount,3);
-    for(const row of seeded.rows) { assert.equal(row.email_verified,true); assert.notEqual(row.password_hash,password); assert.ok(await verifyPassword(password,row.password_hash)); }
-    const second=invoke();assert.equal(second.status,0,second.stderr);
-    const again=await client.query("SELECT u.*,p.password_hash FROM users u JOIN password_credentials p ON p.user_id=u.id WHERE email=ANY($1) ORDER BY email",[emails]);
-    assert.deepEqual(again.rows,seeded.rows);
-  } finally { if(created.length) await client.query("DELETE FROM users WHERE id=ANY($1::uuid[])",[created]); await client.end(); }
+    assert.equal((await client.query('SELECT id FROM users WHERE email=ANY($1)', [emails])).rowCount, 0, 'Fresh namespace required');
+    process.env.NODE_ENV = 'development';
+    const { seedLocalTestUsers } = await import('../scripts/seed-test-users.core.mjs');
+    const password = `Local-${randomUUID()}!`;
+    await seedLocalTestUsers(client, password, namespace);
+    const seeded = await client.query('SELECT u.*,p.password_hash FROM users u JOIN password_credentials p ON p.user_id=u.id WHERE email=ANY($1) ORDER BY email', [emails]);
+    created.push(...seeded.rows.map(row => row.id));
+    assert.equal(seeded.rowCount, 3);
+    const { login } = await import('../src/modules/auth/auth.service.js');
+    applicationPool = (await import('../src/database/pool.js')).default;
+    for (const row of seeded.rows) {
+      assert.equal(row.email_verified, true); assert.ok(row.password_hash !== password, 'Passwords must be hashed');
+      assert.ok(await verifyPassword(password, row.password_hash));
+      assert.equal((await login({ identifier: row.username, password })).user.id, row.id);
+    }
+    await seedLocalTestUsers(client, `Other-${randomUUID()}!`, namespace);
+    const again = await client.query('SELECT u.*,p.password_hash FROM users u JOIN password_credentials p ON p.user_id=u.id WHERE email=ANY($1) ORDER BY email', [emails]);
+    assert.ok(JSON.stringify(again.rows) === JSON.stringify(seeded.rows), 'Rerun must preserve fixture IDs, hashes and all fields');
+  } finally {
+    if (originalMode === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = originalMode;
+    if (created.length) await client.query('DELETE FROM users WHERE id=ANY($1::uuid[]) AND email=ANY($2)', [created, emails]);
+    await applicationPool?.end();
+    await client.end();
+  }
 });
