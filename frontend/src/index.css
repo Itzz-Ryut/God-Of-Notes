@@ -1235,6 +1235,37 @@ body {
   padding: 0.2rem 0;
 }
 
+.document-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.25rem 0.75rem;
+}
+.document-title-row .document-title-field { flex: 1 1 18rem; min-width: 0; }
+.document-title-status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  max-width: 26rem;
+  font-size: 0.75rem;
+  color: var(--app-text-muted);
+}
+.document-title-status [role="status"] { display: inline-flex; align-items: center; gap: 0.25rem; }
+.document-title-status .document-field-error { font-size: inherit; }
+.document-remote-title { overflow-wrap: anywhere; }
+.document-title-action {
+  border: 0;
+  border-radius: 0.25rem;
+  background: var(--app-surface);
+  color: var(--app-text);
+  padding: 0.35rem;
+  font: inherit;
+  cursor: pointer;
+}
+.document-title-action:disabled { opacity: 0.5; cursor: default; }
+.document-title-action:focus-visible { outline: 2px solid var(--app-accent); }
+
 .document-dirty {
   color: var(--app-text-muted);
   font-style: italic;

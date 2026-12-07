@@ -1,6 +1,7 @@
 import * as Y from 'yjs'
 import { yXmlFragmentToProsemirrorJSON } from 'y-prosemirror'
 import { strictContent } from '../../features/documents/prosemirrorSchema.js'
+import { newerTitleMetadata } from '../../features/documents/titleAutosave.js'
 
 export const REMOTE = Symbol('authoritative realtime update')
 const memoryDrafts = new Map()
@@ -29,6 +30,7 @@ export class CollaborationSession {
     this.bind('connect_error', () => { this.capture(true); this.change({ phase: 'recovery-required', message: 'Connection or authentication failed. Your recoverable draft is retained.' }) })
     this.bind('document:joined', p => { if (this.matches(p)) this.change({ capability: p.capability }) })
     this.bind('document:synced', p => this.sync(p))
+    this.bind('document:title', p => this.receiveTitle(p))
     this.bind('document:update:accepted', p => this.accept(p))
     this.bind('document:resync-required', p => this.resync(p))
     this.bind('collaboration:error', p => {
@@ -41,6 +43,9 @@ export class CollaborationSession {
     this.bind('cursor:updated', p => { if (this.matches(p)) this.change({ participants: this.state.participants.map(x => x.userId === p.userId ? { ...x, ...p } : x) }) })
   }
   bind(event, fn) { this.handlers.set(event, fn); this.socket.on(event, fn) }
+  receiveTitle(metadata) {
+    if (this.matches(metadata) && newerTitleMetadata(metadata, this.state.titleMetadata)) this.change({ titleMetadata: metadata })
+  }
   matches(p) { return !this.closed && p?.documentId === this.documentId }
   change(patch) { if (!this.closed) { Object.assign(this.state, patch, { pendingCount: this.pending.length }); this.onChange({ ...this.state }) } }
   start() { this.socket.connect() }
@@ -64,6 +69,7 @@ export class CollaborationSession {
   }
   sync(p) {
     if (!this.matches(p)) return
+    this.receiveTitle(p.titleMetadata)
     if (!this.awaitingSync && p.epoch === this.state.epoch) return // Duplicate synchronization cannot replace an active binding.
     if (p.protocolVersion !== 2 || typeof p.epoch !== 'string') return this.fail('Unsupported realtime protocol')
     this.cancelTimer()

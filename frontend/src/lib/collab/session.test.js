@@ -39,6 +39,23 @@ function type(session, text = 'new ') { session.state.ydoc.getXmlFragment('prose
 function writes(socket) { return socket.sent.filter(x => x.event === 'document:update') }
 function ack(socket, entry, overrides = {}) { socket.receive('document:update:accepted', { ...entry, committed: true, ...overrides }) }
 
+describe('ordered title metadata is independent of Yjs', () => {
+  it('ignores stale, duplicate and other-document metadata without replacing the binding', () => {
+    const { socket, session } = setup(), ydoc = session.state.ydoc
+    socket.receive('document:title', { documentId: 'doc', title: 'New', titleVersion: '9007199254740993:2' })
+    socket.receive('document:title', { documentId: 'doc', title: 'Old', titleVersion: '9007199254740992:3' })
+    socket.receive('document:title', { documentId: 'other', title: 'Wrong', titleVersion: '9007199254740994:1' })
+    socket.receive('document:title', { documentId: 'doc', title: 'Duplicate', titleVersion: '9007199254740993:2' })
+    expect(session.state.titleMetadata.title).toBe('New'); expect(session.state.ydoc).toBe(ydoc)
+    expect(session.state.phase).toBe('saved'); expect(writes(socket)).toHaveLength(0)
+  })
+  it('accepts refreshed title metadata on a same-epoch synchronization without recreating Y.Doc', () => {
+    const { socket, session } = setup(), ydoc = session.state.ydoc
+    socket.receive('document:synced', { ...authoritative(), titleMetadata: { documentId: 'doc', title: 'Fresh', titleVersion: '3:1' } })
+    expect(session.state.titleMetadata.title).toBe('Fresh'); expect(session.state.ydoc).toBe(ydoc)
+  })
+})
+
 describe('protocol V2 persistence outcomes', () => {
   it('retains an update until its matching committed acknowledgement', () => {
     const { socket, session } = setup(); type(session)
@@ -177,8 +194,8 @@ describe('lossless content and browser binary compatibility', () => {
 describe('editor integration boundaries', () => {
   it('forwards title-only saves without sending a stale content snapshot', async () => {
     const patch = vi.spyOn(api, 'patch').mockResolvedValue({ document: { title: 'new' } })
-    await documentsApi.updateDocument('doc', { title: 'new', titleOnly: true, content: content('stale') })
-    expect(patch).toHaveBeenCalledExactlyOnceWith('/documents/doc', { title: 'new', titleOnly: true })
+    await documentsApi.updateDocument('doc', { title: 'new', expectedTitle: 'old', titleOnly: true, content: content('stale') })
+    expect(patch).toHaveBeenCalledExactlyOnceWith('/documents/doc', { title: 'new', expectedTitle: 'old', titleOnly: true })
     patch.mockRestore()
   })
   it('ignores duplicate synchronization without discarding pending updates or replacing bindings', () => {

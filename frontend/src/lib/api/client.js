@@ -15,11 +15,12 @@ export const API_BASE_URL =
  * `credentials: "include"` makes the browser attach the HttpOnly access-token
  * cookie automatically. The access token is never exposed to application code.
  */
-async function request(path, { method = 'GET', body, headers = {} } = {}) {
+async function request(path, { method = 'GET', body, headers = {}, signal } = {}) {
   const options = {
     method,
     credentials: 'include',
     headers: { ...headers },
+    signal,
   }
 
   if (body !== undefined) {

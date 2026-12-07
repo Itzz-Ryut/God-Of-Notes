@@ -58,7 +58,7 @@ describe('personal ownership and effective permissions', () => {
     const html = markup(<DocumentEditor document={document({ documentState: 'OWNER_TRASHED',
       access: { permission: 'EDITOR', source: 'WORKSPACE' } })} />)
     expect(html).toContain('Editing through workspace access')
-    expect(html).toContain('>Save</button>')
+    expect(html).toContain('aria-label="Formatting"')
     expect(html).toContain('Restore document')
     expect(html).toContain('Permanently remove personal ownership')
     expect(html).not.toContain('Share document')
@@ -77,7 +77,7 @@ describe('personal ownership and effective permissions', () => {
     const html = markup(<DocumentEditor document={document({ ownerId: null,
       access: { permission: 'EDITOR', source: 'WORKSPACE' } })} />)
     expect(html).toContain('Workspace-managed')
-    expect(html).toContain('>Save</button>')
+    expect(html).toContain('aria-label="Formatting"')
     expect(html).not.toContain('Move to trash')
     expect(html).not.toContain('Permanently remove personal ownership')
   })

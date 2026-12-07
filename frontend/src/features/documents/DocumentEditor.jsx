@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { Link } from 'react-router-dom'
-import { Bold, Italic, Strikethrough, Underline, Code, SquareCode, Pilcrow, Heading2, Quote, List, ListOrdered, Outdent, ChevronDown, ChevronUp } from 'lucide-react'
+import { Bold, Italic, Strikethrough, Underline, Code, SquareCode, Pilcrow, Heading2, Quote, List, ListOrdered, Outdent, ChevronDown, ChevronUp, Check, Clock, LoaderCircle, TriangleAlert } from 'lucide-react'
 import { EditorState } from 'prosemirror-state'
 import { EditorView } from 'prosemirror-view'
 import { keymap } from 'prosemirror-keymap'
@@ -12,7 +12,8 @@ import { wrapIn, setBlockType, toggleMark, lift, exitCode, splitBlockAs, splitBl
 import { wrapInList, sinkListItem, liftListItem, splitListItem } from 'prosemirror-schema-list'
 import { inputRules, wrappingInputRule, textblockTypeInputRule, smartQuotes, emDash, ellipsis } from 'prosemirror-inputrules'
 import { documentsApi } from './documents.api.js'
-import { ApiError } from '../../lib/api/errors.js'
+import { TitleAutosave } from './titleAutosave.js'
+import TitleNavigationGuard from './TitleNavigationGuard.jsx'
 import SharePanel from '../authorization/SharePanel.jsx'
 import { useAuth } from '../auth/auth.context.jsx'
 import DocumentLifecycleActions, { LifecycleConfirmation } from './DocumentLifecycleActions.jsx'
@@ -118,7 +119,6 @@ function DocumentEditor({ document, onLifecycleCompleted, onRefresh }) {
   const collaboration = useDocumentCollaboration(document?.id, user?.id)
   const [recoveryAction, setRecoveryAction] = useState(null)
   const [lifecycleActive, setLifecycleActive] = useState(false)
-  const baseTitle = typeof document?.title === 'string' ? document.title : ''
   const baseContent = useMemo(
     () => { try { return strictContent(document?.content ?? {}) } catch { return normalizeStoredContent(document?.content) } },
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -126,16 +126,28 @@ function DocumentEditor({ document, onLifecycleCompleted, onRefresh }) {
   )
   const initialDocNode = useMemo(() => editorSchema.nodeFromJSON(baseContent), [baseContent])
 
-  const [title, setTitle] = useState(baseTitle)
-  const [savedTitle, setSavedTitle] = useState(baseTitle)
-  const [titleError, setTitleError] = useState('')
+  const [titleAutosave] = useState(() => {
+    let storage
+    try { storage = globalThis.sessionStorage } catch { /* tab memory fallback */ }
+    return new TitleAutosave({ document, userId: user?.id, storage,
+      update: payload => documentsApi.updateDocument(document.id, payload, { signal: AbortSignal.timeout(12000) }),
+      read: () => documentsApi.getDocument(document.id, { signal: AbortSignal.timeout(12000) }),
+    })
+  })
+  const titleState = useSyncExternalStore(titleAutosave.subscribe, titleAutosave.getSnapshot, titleAutosave.getSnapshot)
+  const title = titleState.draft
+  const isSaving = titleState.busy
+  const forbidden = titleState.denied
+  const titleError = titleState.status === 'validation' ? titleState.message : ''
   const [saveError, setSaveError] = useState('')
-  const [isSaving, setIsSaving] = useState(false)
-  const savingRef = useRef(false)
-  const [forbidden, setForbidden] = useState(false)
+  useEffect(() => { titleAutosave.start(); return () => titleAutosave.stop() }, [titleAutosave])
+  useEffect(() => { titleAutosave.receive(collaboration.titleMetadata) }, [titleAutosave, collaboration.titleMetadata])
   const isOwner = isDocumentOwner(document, user?.id)
   const isEditable = canEditDocument(document) && !forbidden && collaboration.capability !== 'VIEW'
-  const editEnabled = isEditable && !lifecycleActive && !isSaving && !!collaboration.ydoc && ['saved', 'unsaved'].includes(collaboration.phase)
+  const editEnabled = isEditable && !lifecycleActive && !!collaboration.ydoc && ['saved', 'unsaved'].includes(collaboration.phase)
+  useEffect(() => {
+    titleAutosave.setAllowed(isEditable && !lifecycleActive && collaboration.capability === 'EDIT' && ['saved', 'unsaved'].includes(collaboration.phase))
+  }, [titleAutosave, isEditable, lifecycleActive, collaboration.capability, collaboration.phase])
   const editEnabledRef = useRef(editEnabled)
   editEnabledRef.current = editEnabled
   const [shareOpen, setShareOpen] = useState(false)
@@ -281,7 +293,7 @@ function DocumentEditor({ document, onLifecycleCompleted, onRefresh }) {
     viewRef.current?.setProps({ editable: () => editEnabledRef.current })
   }, [editEnabled])
 
-  const isDirty = title !== savedTitle || collaboration.pendingCount > 0 || !!collaboration.recovery
+  const isDirty = titleState.unresolved || collaboration.pendingCount > 0 || !!collaboration.recovery
 
   useEffect(() => {
     if (!isDirty) return undefined
@@ -292,53 +304,6 @@ function DocumentEditor({ document, onLifecycleCompleted, onRefresh }) {
     window.addEventListener('beforeunload', handler)
     return () => window.removeEventListener('beforeunload', handler)
   }, [isDirty])
-
-  const describeFailure = (err) => {
-    if (err instanceof ApiError) {
-      if (err.status === 0) return 'Could not reach the server. Your edits are intact — try Save again.'
-      if (err.status === 400) {
-        const d = err.details && typeof err.details === 'object' ? err.details : null
-        const extra = d ? [d.title, d.content].filter(Boolean).join(' ') : ''
-        return `The server rejected this save.${extra ? ` ${extra}` : ''} Your edits are intact.`
-      }
-      if (err.status === 401) return 'Your session expired. Your edits are intact — sign in again, then retry Save.'
-      if (err.status === 403) {
-        setForbidden(true)
-        return 'You do not have permission to save this document. Your edits are intact.'
-      }
-      if (err.status === 404) return 'This document is no longer available. Your edits are intact.'
-      return 'Could not save this document. Your edits are intact — try again.'
-    }
-
-  }
-
-  const handleSave = async () => {
-    if (savingRef.current || isSaving || lifecycleActive || !isEditable) return
-    setSaveError('')
-    const trimmed = title.trim()
-    if (trimmed.length === 0) {
-      setTitleError('Title is required.')
-      return
-    }
-    if (trimmed.length > TITLE_MAX) {
-      setTitleError('Title must be 255 characters or fewer.')
-      return
-    }
-    const payload = { title, titleOnly: true }
-    savingRef.current = true
-    setIsSaving(true)
-    try {
-      const res = await documentsApi.updateDocument(document.id, payload)
-      const saved = res?.document ?? null
-      const sTitle = typeof saved?.title === 'string' ? saved.title : payload.title
-      setSavedTitle(sTitle)
-    } catch (err) {
-      setSaveError(describeFailure(err))
-    } finally {
-      savingRef.current = false
-      setIsSaving(false)
-    }
-  }
 
   const marks = editorSchema.marks
   const nodes = editorSchema.nodes
@@ -386,22 +351,13 @@ function DocumentEditor({ document, onLifecycleCompleted, onRefresh }) {
           ))}
         </div>
         <div className="document-savebar">
-          <span role="status" aria-live="polite" className={isDirty ? 'document-dirty' : 'document-clean'}>
-            {isSaving ? 'Saving…' : isDirty ? 'Unsaved changes' : collaboration.phase === 'saved' ? 'Saved' : collaboration.phase.replaceAll('-', ' ')}
-          </span>
           {isOwner && document.documentState === 'ACTIVE' && !lifecycleActive && (
             <button type="button" className="btn btn-secondary document-share-trigger"
               onClick={() => setShareOpen(true)} aria-label="Share document">Share</button>
           )}
-          {isEditable && (
-            <button type="button" className="btn btn-primary" onClick={handleSave}
-              title="Save document title" disabled={isSaving || lifecycleActive || title === savedTitle}>
-              {isSaving ? 'Saving…' : 'Save'}
-            </button>
-          )}
         </div>
         <DocumentLifecycleActions document={document} userId={user?.id} disabled={isSaving}
-          dirty={isDirty} onCompleted={onLifecycleCompleted} onRefresh={onRefresh} onActiveChange={setLifecycleActive} />
+          dirty={isDirty} onCompleted={(...args) => { titleAutosave.useServer(); onLifecycleCompleted?.(...args) }} onRefresh={onRefresh} onActiveChange={setLifecycleActive} />
       </div>
         <div className="document-meta" aria-label="Document lifecycle">
           {document.documentState === 'OWNER_TRASHED' && <span className="document-state">In owner trash</span>}
@@ -409,6 +365,7 @@ function DocumentEditor({ document, onLifecycleCompleted, onRefresh }) {
           {!isEditable && <span className="document-access">Read-only</span>}
           {document.documentState === 'OWNER_TRASHED' && isEditable && <span>Editing through workspace access</span>}
         </div>
+        <div className="document-title-row">
         <label className="document-title-field">
         <input
           id="document-title"
@@ -418,20 +375,31 @@ function DocumentEditor({ document, onLifecycleCompleted, onRefresh }) {
           aria-label="Document title"
           value={title}
           maxLength={TITLE_MAX + 20}
-          readOnly={!isEditable || lifecycleActive || isSaving}
-          onChange={(e) => {
-            setTitle(e.target.value)
-            setTitleError('')
-          }}
+          readOnly={!isEditable || lifecycleActive}
+          onChange={(event) => titleAutosave.edit(event.target.value)}
+          onBlur={() => { void titleAutosave.flush() }}
           aria-invalid={titleError ? 'true' : undefined}
           aria-describedby={titleError ? 'document-title-error' : undefined}
         />
       </label>
-      {titleError ? (
-        <p id="document-title-error" className="document-field-error" role="alert">
-          {titleError}
-        </p>
-      ) : null}
+      <div className="document-title-status">
+        <span role="status" aria-live="polite" title={titleState.message || 'Title and content persistence'}>
+          {titleState.busy ? <LoaderCircle size={14} aria-hidden="true" />
+            : titleState.status === 'saved' && collaboration.phase === 'saved' ? <Check size={14} aria-hidden="true" />
+            : ['error', 'validation', 'uncertain', 'conflict', 'recovery'].includes(titleState.status) ? <TriangleAlert size={14} aria-hidden="true" /> : <Clock size={14} aria-hidden="true" />}
+          {titleState.busy ? 'Saving…' : titleState.status === 'saved' ? (collaboration.phase === 'saved' ? 'Saved' : collaboration.phase === 'unsaved' ? 'Pending' : collaboration.phase.replaceAll('-', ' '))
+            : titleState.status === 'pending' ? 'Pending' : titleState.status === 'conflict' ? 'Title conflict' : 'Title not saved'}
+        </span>
+        {titleState.message && <span id="document-title-error" className="document-field-error" role="alert">{titleState.message}</span>}
+        {titleState.status === 'conflict' && <span className="document-remote-title">Server title: {titleState.server.title}</span>}
+        {titleState.unresolved && !titleState.busy && ['error', 'uncertain', 'recovery', 'conflict'].includes(titleState.status) && <>
+          <button type="button" className="document-title-action" disabled={!titleState.allowed || titleState.denied}
+            onClick={() => { void titleAutosave.retry(titleState.status === 'conflict') }}>{titleState.status === 'conflict' ? 'Keep my title' : 'Retry title'}</button>
+          <button type="button" className="document-title-action" onClick={() => titleAutosave.useServer()}>Use saved title</button>
+          {titleState.denied && <button type="button" className="document-title-action" onClick={onRefresh}>Recheck access</button>}
+        </>}
+      </div>
+      </div>
       <div className="document-save-hint" role="status" aria-live="polite">
         {collaboration.message && <p>{collaboration.message}</p>}
         {collaboration.outcome === 'retryable' && <button className="btn btn-secondary" type="button" onClick={() => collaboration.session.current?.retry()}>Retry unsaved update</button>}
@@ -519,6 +487,7 @@ function DocumentEditor({ document, onLifecycleCompleted, onRefresh }) {
         </button>
         </div>
       )}
+      <TitleNavigationGuard controller={titleAutosave} state={titleState} />
       <div ref={mountRef} className="document-editor-content document-editor-editable" aria-label="Document content" />
       {shareOpen && (
         <SharePanel document={document} onClose={() => setShareOpen(false)} />

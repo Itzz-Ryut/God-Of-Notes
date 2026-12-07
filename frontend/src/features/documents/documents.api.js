@@ -64,8 +64,8 @@ export const documentsApi = {
 
   /** Fetch one document by id. Backend authorizes; the frontend never
    * decides access itself. */
-  getDocument(documentId) {
-    return api.get(`/documents/${documentId}`)
+  getDocument(documentId, config) {
+    return config ? api.get(`/documents/${documentId}`, config) : api.get(`/documents/${documentId}`)
   },
 
   trashDocument(documentId) {
@@ -85,15 +85,18 @@ export const documentsApi = {
   },
 
   /**
-   * Update a document's title + content (F5.2 explicit save).
+   * Update content explicitly, or autosave only a guarded title.
    *
    * Backend contract (source of truth: documents.controller.js /
    * documents.service.js / documents.validation.js):
    *
    *   PATCH /api/documents/:documentId  (authenticate, cookie-based)
-   *     body: { title, content } or { title, titleOnly: true } — BOTH required:
+   *     body: { title, content } or { title, titleOnly: true, expectedTitle }:
    *       - title: string; backend trims; must be 1–255 chars after trim
    *       - content: required JSON object (never null/array)
+   *       - expectedTitle: last observed exact title, required for titleOnly
+   *     Title-only success includes titleVersion; 409 TITLE_CONFLICT includes
+   *     current authorized title metadata. Content is never sent in this mode.
    *     200 { document: { id, title, content, createdBy, ownerId,
    *                       documentState, createdAt, updatedAt } }
    *     400 VALIDATION_ERROR (details.title / details.content)
@@ -103,8 +106,9 @@ export const documentsApi = {
    *
    * No ownership fields are ever sent — identity comes from the session.
    */
-  updateDocument(documentId, { title, content, titleOnly = false }) {
-    return api.patch(`/documents/${documentId}`, titleOnly === true ? { title, titleOnly: true } : { title, content })
+  updateDocument(documentId, { title, content, titleOnly = false, expectedTitle }, config) {
+    const payload = titleOnly === true ? { title, titleOnly: true, expectedTitle } : { title, content }
+    return config ? api.patch(`/documents/${documentId}`, payload, config) : api.patch(`/documents/${documentId}`, payload)
   },
 
   /**
