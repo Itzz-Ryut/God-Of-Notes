@@ -64,7 +64,7 @@ const persistCollaborationState = async (documentId, state, db, actorUserId) => 
   const updated = await updateDocument(
     documentId,
     {
-      title: typeof state?.title === "string" ? state.title : document.title,
+      title: document.title,
       content: serialized.content,
     },
     db,

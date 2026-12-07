@@ -720,7 +720,7 @@ test('Title-only saves preserve concurrently committed collaboration content and
   const id = await document(), client = await socket(owner), seed = await join(client, id), y = clientDocument(seed);
   y.getXmlFragment('prosemirror').get(0).get(0).insert(0, 'concurrent ');
   await sendUpdate(client, id, seed, Y.encodeStateAsUpdate(y));
-  await docs.updateDocumentForUser(owner, id, { title: 'Renamed', titleOnly: true, content: content('stale browser body') });
+  await docs.updateDocumentForUser(owner, id, { title: 'Renamed', expectedTitle: 'Lifecycle fixture', titleOnly: true, content: content('stale browser body') });
   assert.equal((await row(id)).title, 'Renamed');
   assert.equal((await row(id)).content.content[0].content[0].text, 'concurrent original');
   assert.equal(realtime.realtimeSessionRegistry.getSession(id).epoch, seed.epoch);
@@ -772,9 +772,64 @@ test('Title-only HTTP saves do not allocate an idle realtime session or replace 
   const id = await document(), before = await row(id);
   const response = await fetch(`${endpoint}/api/documents/${id}`, { method: 'PATCH', headers: {
     'Content-Type': 'application/json', Authorization: `Bearer ${jwt.sign({}, process.env.JWT_SECRET, { subject: owner.id, expiresIn: '5m' })}`,
-  }, body: JSON.stringify({ title: 'Title only', titleOnly: true }) });
+  }, body: JSON.stringify({ title: 'Title only', expectedTitle: before.title, titleOnly: true }) });
   assert.equal(response.status, 200);
   assert.equal((await response.json()).document.title, 'Title only');
   assert.deepEqual((await row(id)).content, before.content);
   assert.equal(realtime.realtimeSessionRegistry.getSession(id), null);
+});
+
+test('Title CAS serializes competing renames and returns current authorized metadata', async () => {
+  const id = await document();
+  const results = await Promise.allSettled(['One', 'Two'].map(title => docs.updateDocumentForUser(owner, id, {
+    title, titleOnly: true, expectedTitle: 'Lifecycle fixture',
+  })));
+  assert.equal(results.filter(r => r.status === 'fulfilled').length, 1);
+  const error = results.find(r => r.status === 'rejected').reason;
+  assert.equal(error.code, 'TITLE_CONFLICT');
+  assert.equal(error.details.title, (await row(id)).title);
+  assert.match(error.details.titleVersion, /^\d+:\d+$/);
+  await reject(docs.updateDocumentForUser(owner, id, { title: 'Missing guard', titleOnly: true }), 400);
+  await reject(docs.updateDocumentForUser(viewer, id, { title: 'Denied', titleOnly: true, expectedTitle: error.details.title }), 403);
+});
+
+test('Title metadata uses authorized recipients, preserves epoch and survives stale body title state', async () => {
+  const id = await document(); await auth.grantDocumentPermission(owner.id, id, viewer.id, 'VIEWER');
+  const writer = await socket(owner), reader = await socket(viewer), revoked = await socket(editor);
+  const seed = await join(writer, id); const viewSeed = await join(reader, id); await join(revoked, id);
+  assert.equal(seed.titleMetadata.title, 'Lifecycle fixture');
+  assert.match(viewSeed.titleMetadata.titleVersion, /^\d+:\d+$/);
+  let leaked = false; revoked.on('document:title', () => { leaked = true });
+  await auth.revokeDocumentPermission(owner.id, id, editor.id);
+  const received = event(reader, 'document:title');
+  const updated = await docs.updateDocumentForUser(owner, id, { title: '  Committed  ', expectedTitle: 'Lifecycle fixture', titleOnly: true });
+  assert.equal((await received).title, 'Committed');
+  assert.equal(updated.document.title, 'Committed');
+  assert.equal(leaked, false);
+  assert.equal(realtime.realtimeSessionRegistry.getSession(id).epoch, seed.epoch);
+  await persistCollaborationState(id, { ...content('new body'), title: 'stale cached title' }, undefined, owner.id);
+  assert.equal((await row(id)).title, 'Committed');
+  assert.equal((await row(id)).content.blocks[0].text, 'new body');
+  const fresh = await docs.getDocumentForUser(owner, id);
+  assert.ok(BigInt(fresh.document.titleVersion.split(':')[0]) > BigInt(updated.document.titleVersion.split(':')[0]));
+});
+
+test('Rolled-back titles never publish; nested title writes have ordered metadata', async () => {
+  const id = await document(), writer = await socket(owner); await join(writer, id);
+  let publications = []; writer.on('document:title', p => publications.push(p));
+  await assert.rejects(transaction(async client => {
+    await docs.updateDocumentForUser(owner, id, { title: 'Rolled back', expectedTitle: 'Lifecycle fixture', titleOnly: true }, client);
+    throw new Error('rollback title');
+  }));
+  assert.equal((await row(id)).title, 'Lifecycle fixture'); assert.equal(publications.length, 0);
+  const last = event(writer, 'document:title');
+  const versions = await transaction(async client => {
+    const a = await docs.updateDocumentForUser(owner, id, { title: 'First', expectedTitle: 'Lifecycle fixture', titleOnly: true }, client);
+    const b = await docs.updateDocumentForUser(owner, id, { title: 'Final', expectedTitle: 'First', titleOnly: true }, client);
+    return [a.document.titleVersion, b.document.titleVersion];
+  });
+  await last;
+  assert.equal(versions[0].split(':')[0], versions[1].split(':')[0]);
+  assert.ok(Number(versions[1].split(':')[1]) > Number(versions[0].split(':')[1]));
+  assert.equal((await row(id)).title, 'Final');
 });

@@ -58,6 +58,7 @@ const updateDocument = asyncHandler(async (req, res) => {
       title: req.body?.title,
       content: req.body?.content,
       titleOnly: req.body?.titleOnly,
+      expectedTitle: req.body?.expectedTitle,
     },
   );
 

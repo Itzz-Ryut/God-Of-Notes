@@ -23,6 +23,7 @@ import {
 } from "../collaboration.crdt.js";
 import { persistCollaborationState } from "../collaboration.persistence.js";
 import { findDocumentById } from "../../documents/documents.repository.js";
+import { documentTitleMetadata } from '../../documents/documents.title.js';
 
 import ERROR_CODES from "../../../errors/errorCodes.js";
 
@@ -32,6 +33,7 @@ const COLLABORATION_EVENTS = Object.freeze({
   JOINED: "document:joined",
   LEFT: "document:left",
   SYNC: "document:synced",
+  TITLE: "document:title",
   UPDATE: "document:update",
   UPDATE_ACCEPTED: "document:update:accepted",
   ERROR: "collaboration:error",
@@ -246,6 +248,12 @@ const publishAuthorized = async (io, documentId, event, payload, client) => {
   for (const socket of recipients) socket.emit(event, payload);
 };
 
+const publishDocumentTitle = async (documentId, metadata, client) => {
+  for (const io of activeTransports) {
+    await publishAuthorized(io, documentId, COLLABORATION_EVENTS.TITLE, metadata, client);
+  }
+};
+
 const attachRealtimeTransport = (httpServer, {
   persist = persistCollaborationState,
   publish = publishAuthorized,
@@ -324,6 +332,8 @@ const attachRealtimeTransport = (httpServer, {
       }
 
       const connectionId = socket.id;
+      const document = await findDocumentById(documentId, client);
+      const titleMetadata = await documentTitleMetadata(document, client);
       const { session } = realtimeSessionRegistry.addConnection(documentId, connectionId, {
         socketId: socket.id,
         userId: actor.userId,
@@ -345,6 +355,7 @@ const attachRealtimeTransport = (httpServer, {
         epoch: session.epoch,
         protocolVersion: 2,
         reset: true,
+        titleMetadata,
       });
 
       // 19.8: presence is registered AFTER the join + state exposure
@@ -526,4 +537,5 @@ export {
   attachRealtimeTransport,
   invalidateDocumentSession,
   publishAuthorized,
+  publishDocumentTitle,
 };

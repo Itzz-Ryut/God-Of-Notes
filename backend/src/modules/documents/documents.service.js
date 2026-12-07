@@ -33,7 +33,9 @@ import {
 import {
   realtimeSessionRegistry,
   invalidateDocumentSession,
+  publishDocumentTitle,
 } from "../collaboration/realtime/realtime.handler.js";
+import { documentTitleMetadata } from './documents.title.js';
 import {
   extractSnapshot,
   reconcilePatchIntoLiveState,
@@ -296,15 +298,16 @@ const getDocumentForUser = async (user, documentId, client) => {
   return {
     document: {
       ...toPublicDocument(document),
+      ...(await documentTitleMetadata(document, client)),
       access,
     },
   };
 };
 
-const updateDocumentForUser = async (user, documentId, { title, content, titleOnly = false }, client) => {
+const updateDocumentForUser = async (user, documentId, { title, content, titleOnly = false, expectedTitle }, client) => {
   if (!client) {
     return withTransaction((client) =>
-      updateDocumentForUser(user, documentId, { title, content, titleOnly }, client),
+      updateDocumentForUser(user, documentId, { title, content, titleOnly, expectedTitle }, client),
     );
   }
 
@@ -319,6 +322,9 @@ const updateDocumentForUser = async (user, documentId, { title, content, titleOn
   validateDocumentId(documentId);
 
   validateUpdateDocumentInput({ title, content: titleOnly === true ? {} : content });
+  if (titleOnly === true && (typeof expectedTitle !== 'string' || expectedTitle.length > 255)) {
+    throw new AppError(400, ERROR_CODES.VALIDATION_ERROR, 'Expected previous title is required', { expectedTitle: 'Provide the last observed title' });
+  }
 
   const allowed = await canEditDocument(user.id, documentId, client);
 
@@ -342,12 +348,17 @@ const updateDocumentForUser = async (user, documentId, { title, content, titleOn
 
   // A title save must not replace a concurrently edited body with a browser snapshot.
   if (titleOnly === true) {
+    if (document.title !== expectedTitle) {
+      throw new AppError(409, 'TITLE_CONFLICT', 'The title changed while you were editing', await documentTitleMetadata(document, client));
+    }
     const updated = await updateDocument(documentId, { title: title.trim(), content: document.content }, client);
     if (!updated) throw new AppError(409, ERROR_CODES.CONFLICT, "Document could not be updated");
-    afterCommit(client, () => {
+    const metadata = await documentTitleMetadata(updated, client);
+    afterCommit(client, async () => {
       if (realtimeSessionRegistry.getSession(documentId)) realtimeSessionRegistry.setDocumentTitle(documentId, title.trim());
+      await publishDocumentTitle(documentId, metadata, client);
     });
-    return { document: toPublicDocument(updated) };
+    return { document: { ...toPublicDocument(updated), ...metadata } };
   }
 
   const liveCrdt = realtimeSessionRegistry.getLiveCrdt(documentId);
