@@ -19,13 +19,14 @@ import { generateOtp, hashOtp, getOtpExpiry, verifyOtp } from "./otp.js";
 
 import {
   findUserByEmail,
+  findUserById,
   findUserByUsername,
   createUser,
   createPasswordCredential,
   findPasswordCredentialByUserId,
   createPasswordReset,
   findPasswordResetByTokenHash,
-  updatePasswordCredential,
+  upsertPasswordCredential,
   markPasswordResetUsed,
   invalidatePreviousPasswordResets,
   createEmailVerification,
@@ -345,129 +346,57 @@ const login = async ({ identifier, password }) => {
   };
 };
 
+const FORGOT_PASSWORD_MESSAGE = 'If an account exists for this email, a password reset link has been sent';
+const invalidResetToken = () => new AppError(400, ERROR_CODES.INVALID_RESET_TOKEN, 'Invalid or expired password reset token');
+
 const forgotPassword = async ({ email }) => {
   validateForgotPassword({ email });
-
   const normalizedEmail = email.trim().toLowerCase();
 
-  const user = await findUserByEmail(normalizedEmail);
-  
-  /*
-   *don't reveal whether the account exists.
-   */
-  if (!user) {
-    return {
-      message:
-        "If an account exists for this email, a password reset link has been sent",
-    };
-  }
+  // Use the existing lifecycle transaction ordering for eligibility, token
+  // invalidation and insertion. Delivery happens after commit, outside locks.
+  const issued = await withTransaction(async (client) => {
+    const user = await findUserByEmail(normalizedEmail, client);
+    if (!user?.email_verified) return null;
 
-  const passwordCredential =
-  await findPasswordCredentialByUserId(user.id);
-
-  if (!passwordCredential) {
-  return {
-    message:
-      "If an account exists for this email, a password reset link has been sent",
-    };
-  }
-
-  await invalidatePreviousPasswordResets(user.id);
-
-  const resetToken = generateResetToken();
-  const tokenHash = hashResetToken(resetToken);
-  const expiresAt = getResetTokenExpiry();
-
-  await createPasswordReset({
-    userId: user.id,
-    tokenHash,
-    expiresAt,
+    const resetToken = generateResetToken();
+    await invalidatePreviousPasswordResets(user.id, client);
+    await createPasswordReset({ userId: user.id, tokenHash: hashResetToken(resetToken), expiresAt: getResetTokenExpiry() }, client);
+    return { email: user.email, resetToken };
   });
 
-  try {
-    await sendPasswordResetEmail({
-      email: user.email,
-      resetToken,
-    });
-  } catch {
-    // Preserve account-enumeration protection: do not reveal delivery failure.
+  if (issued) {
+    try { await sendPasswordResetEmail(issued); }
+    catch { /* The same response covers missing/ineligible users and delivery failures. */ }
   }
-
-  return {
-    message:
-      "If an account exists for this email, a password reset link has been sent",
-  };
+  return { message: FORGOT_PASSWORD_MESSAGE };
 };
 
 const resetPassword = async ({ token, password }) => {
-  validateResetPassword({
-    token,
-    password,
-  });
-
-  const normalizedToken = token.trim();
-
-  const tokenHash = hashResetToken(normalizedToken);
-
-  const reset = await findPasswordResetByTokenHash(tokenHash);
-
-  if (!reset) {
-    throw new AppError(
-      400,
-      ERROR_CODES.INVALID_RESET_TOKEN,
-      "Invalid or expired password reset token",
-    );
-  }
-
-  if (reset.used_at) {
-    throw new AppError(
-      400,
-      ERROR_CODES.RESET_TOKEN_ALREADY_USED,
-      "Invalid or expired password reset token",
-    );
-  }
-
-  if (new Date(reset.expires_at) <= new Date()) {
-    throw new AppError(
-      400,
-      ERROR_CODES.RESET_TOKEN_EXPIRED,
-      "Invalid or expired password reset token",
-    );
-  }
-
+  validateResetPassword({ token, password });
+  const tokenHash = hashResetToken(token.trim());
+  // Preliminary rejection avoids bcrypt work for invalid tokens. It is never
+  // authority to consume a token: every condition is rechecked under the lock.
+  const candidate = await findPasswordResetByTokenHash(tokenHash);
+  if (!candidate || candidate.used_at || new Date(candidate.expires_at) <= new Date()) throw invalidResetToken();
   const passwordHash = await hashPassword(password);
 
   await withTransaction(async (client) => {
-    const updatedCredential = await updatePasswordCredential(
-      {
-        userId: reset.user_id,
-        passwordHash,
-      },
-      client,
-    );
+    const reset = await findPasswordResetByTokenHash(tokenHash, client, true);
+    if (!reset || reset.used_at) throw invalidResetToken();
+    const user = await findUserById(reset.user_id, client);
+    if (!user?.email_verified) throw invalidResetToken();
 
-    if (!updatedCredential) {
-      throw new AppError(
-        500,
-        ERROR_CODES.PASSWORD_RESET_FAILED,
-        "Password reset could not be completed",
-      );
-    }
-
-    const usedReset = await markPasswordResetUsed(reset.id, client);
-
-    if (!usedReset) {
-      throw new AppError(
-        409,
-        ERROR_CODES.RESET_TOKEN_ALREADY_USED,
-        "Password reset token has already been used",
-      );
-    }
+    // The guarded UPDATE checks database wall-clock expiry at consumption,
+    // including time spent waiting for locks or computing the password hash.
+    const claimed = await markPasswordResetUsed(reset.id, client);
+    if (!claimed) throw invalidResetToken();
+    const credential = await upsertPasswordCredential({ userId: user.id, passwordHash }, client);
+    if (!credential) throw new AppError(500, ERROR_CODES.PASSWORD_RESET_FAILED, 'Password reset could not be completed');
+    await invalidatePreviousPasswordResets(user.id, client);
   });
-
-  return {
-    message: "Password reset successfully",
-  };
+  // Preserve existing session semantics: this does not revoke issued JWTs.
+  return { message: 'Password reset successfully' };
 };
 
 export {

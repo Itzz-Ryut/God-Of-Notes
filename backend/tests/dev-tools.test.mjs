@@ -25,13 +25,13 @@ test("production defaults to Brevo and never logs OTP or reset tokens", () => {
   assert.equal(result.status, 0, result.stderr);
   assert.ok(!result.stdout.includes("secret-otp") && !result.stdout.includes("secret-reset"));
 });
-test("explicit development transport prints local OTP/reset without contacting Brevo", () => {
+test("explicit development transport prints local OTP but redacts reset links without contacting Brevo", () => {
   const result = run(`globalThis.fetch=()=>{throw Error("must not send")};
     const mail=await import("./src/modules/auth/email.service.js");
     await mail.sendVerificationOtp({email:"owner@example.test",otp:"local-otp"});
     await mail.sendPasswordResetEmail({email:"owner@example.test",resetToken:"local-reset"});`, {NODE_ENV:"development", EMAIL_TRANSPORT:"console", FRONTEND_URL:"http://localhost:5173"});
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /local-otp/); assert.match(result.stdout, /local-reset/);
+  assert.match(result.stdout, /local-otp/); assert.ok(!result.stdout.includes('local-reset')); assert.match(result.stdout, /reset-content-redacted/);
 });
 for (const overrides of [
   {NODE_ENV:"production"}, {DATABASE_URL:"postgres://lifecycle_test_user:x@remote.example.test/god_of_notes_lifecycle_test"},

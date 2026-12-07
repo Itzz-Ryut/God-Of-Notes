@@ -6,6 +6,12 @@ const EMAIL_ENDPOINT = "https://api.brevo.com/v3/smtp/email";
 async function deliverEmail({ email, subject, textContent, operation, correlationId }) {
   if (env.emailTransport === "console") {
     if (process.env.NODE_ENV !== "development") throw new Error("Development email transport forbidden");
+    if (operation === 'sendPasswordResetEmail') {
+      // Even explicit development transport must not disclose bearer tokens.
+      // Reset testing uses intercepted email; this is not inbox delivery.
+      console.log(JSON.stringify({ service: 'development-email', operation, stage: 'reset-content-redacted' }));
+      return;
+    }
     console.log(JSON.stringify({ service: "development-email", email, subject, textContent }));
     return;
   }

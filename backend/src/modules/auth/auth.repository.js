@@ -78,7 +78,8 @@ const createPasswordReset = async (
 
 const findPasswordResetByTokenHash = async (
   tokenHash,
-  db = pool
+  db = pool,
+  lock = false,
 ) => {
   const result = await db.query(
     `
@@ -92,6 +93,7 @@ const findPasswordResetByTokenHash = async (
       FROM password_resets
       WHERE token_hash = $1
       LIMIT 1
+      ${lock ? 'FOR UPDATE' : ''}
     `,
     [tokenHash]
   );
@@ -131,9 +133,10 @@ const markPasswordResetUsed = async (
   const result = await db.query(
     `
       UPDATE password_resets
-      SET used_at = NOW()
+      SET used_at = clock_timestamp()
       WHERE id = $1
         AND used_at IS NULL
+        AND expires_at > clock_timestamp()
       RETURNING
         id,
         user_id,
@@ -142,6 +145,19 @@ const markPasswordResetUsed = async (
     [resetId]
   );
 
+  return result.rows[0] ?? null;
+};
+
+// Called only after the reset token is claimed inside its transaction. The
+// existing unique(user_id) constraint also prevents duplicate credentials.
+const upsertPasswordCredential = async ({ userId, passwordHash }, db = pool) => {
+  const result = await db.query(`
+    INSERT INTO password_credentials (user_id, password_hash)
+    VALUES ($1, $2)
+    ON CONFLICT (user_id) DO UPDATE
+      SET password_hash = EXCLUDED.password_hash, updated_at = NOW()
+    RETURNING id, user_id, created_at, updated_at
+  `, [userId, passwordHash]);
   return result.rows[0] ?? null;
 };
 
@@ -341,6 +357,7 @@ export {
   createPasswordReset,
   findPasswordResetByTokenHash,
   updatePasswordCredential,
+  upsertPasswordCredential,
   markPasswordResetUsed,
   invalidatePreviousPasswordResets,
   createEmailVerification,

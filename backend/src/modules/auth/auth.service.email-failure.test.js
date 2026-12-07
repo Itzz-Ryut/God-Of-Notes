@@ -5,10 +5,10 @@ import vm from "node:vm";
 
 // Load the actual auth source with synthetic dependencies. No database module
 // or database driver can be imported by this harness.
-async function harness({ missing = false, credential = true, cooldown = false } = {}) {
+async function harness({ missing = false, credential = true, cooldown = false, verified = false } = {}) {
   const source = await readFile(new URL("./auth.service.js", import.meta.url), "utf8");
   const events = [];
-  const user = { id: "isolated-user", email: "isolated@example.test", username: "isolated", email_verified: false };
+  const user = { id: "isolated-user", email: "isolated@example.test", username: "isolated", email_verified: verified };
   const record = name => async () => { events.push(name); };
   const context = vm.createContext({ Date });
   const mod = new vm.SourceTextModule(source, { context });
@@ -58,12 +58,17 @@ test("resend verification preserves 60-second cooldown", async () => {
   assert.deepEqual(events, []);
 });
 test("forgot password preserves generic response on email failure", async () => {
-  const { auth, events } = await harness();
+  const { auth, events } = await harness({ verified: true });
   assert.equal((await auth.forgotPassword({ email: "isolated@example.test" })).message, generic);
   assert.deepEqual(events, ["invalidatePreviousPasswordResets", "createPasswordReset", "sendPasswordResetEmail"]);
 });
-for (const options of [{ missing: true }, { credential: false }]) test(`forgot password preserves generic response without email ${JSON.stringify(options)}`, async () => {
+for (const options of [{ missing: true }, { verified: false }]) test(`forgot password preserves generic response without email ${JSON.stringify(options)}`, async () => {
   const { auth, events } = await harness(options);
   assert.equal((await auth.forgotPassword({ email: "isolated@example.test" })).message, generic);
   assert.deepEqual(events, []);
+});
+test('verified Google-only accounts issue reset tokens without creating credentials, including on delivery failure', async () => {
+  const { auth, events } = await harness({ verified: true, credential: false });
+  assert.equal((await auth.forgotPassword({ email: 'isolated@example.test' })).message, generic);
+  assert.deepEqual(events, ['invalidatePreviousPasswordResets', 'createPasswordReset', 'sendPasswordResetEmail']);
 });
